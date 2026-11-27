@@ -17,8 +17,9 @@ import { checkForUpdate, type UpdateInfo } from "./update.ts";
 import type { RunHandle } from "./runner.ts";
 import { setLang, t } from "./i18n.ts";
 import { effectiveMode, loadSettings, timetableSwitch, uiLang } from "./settings.ts";
-import { cachedMe, collectSlack, dmSelf } from "./slack.ts";
-import { intakeSlack } from "./intake.ts";
+import { cachedMe, collectSlack, collectWatched, dmSelf } from "./slack.ts";
+import { claimOf, inboxHeld, strandedInbox, WATCH_POLL_MS, WATCH_SAFETY_MS, watchedThreads } from "./desk.ts";
+import { inboxSkip, intakeSlack } from "./intake.ts";
 import { startTaskRun } from "./handle.ts";
 import { log, setLogDir } from "./util.ts";
 
@@ -111,12 +112,30 @@ export async function runDaemon(profiles: Profile[], opts: DaemonOptions = {}): 
   // I posted where a reply card waits: maybe I sent its draft from Slack. Look a moment later, once
   // Slack has taken the draft off its list.
   let draftsRequested = false;
+  // Threads desktop sessions claimed (desk.ts). The socket names the one with a new message and only that
+  // one is read; all of them are read every WATCH_SAFETY_MS while it is up, every WATCH_POLL_MS while not,
+  // and at once after it reconnects.
+  const dueThreads = new Set<string>();
+  let watchRequested = false;
+  let lastWatch = 0;
+  // Inbox messages with no desktop session to take them: told once an hour at most.
+  let strandedToldAt = 0;
+  // The inbox is gone (the desktop app restarted, which stops every background wait): told once it has
+  // been gone INBOX_LOST_MS, so an inbox that only restarts its wait is not reported. null: not held since.
+  let inboxLastHeld: number | null = null;
+  const INBOX_LOST_MS = 30_000;
   const realtime = new Realtime({
     me: () => cachedMe(first.db)?.userId ?? "",
     onCollect: (reason) => {
       log(`listener: collect now (${reason})`);
       collectRequested = true;
+      if (reason === "reconnected") watchRequested = true;
       wake?.();
+    },
+    watched: (channel, threadTs) => {
+      const claim = claimOf(first.db, { channel, ts: threadTs, thread_ts: threadTs });
+      if (claim) dueThreads.add(claim.key);
+      return Boolean(claim);
     },
     onMine: (channel) => {
       const waiting = first.db.prepare("SELECT 1 FROM approvals WHERE status = 'pending' AND kind = 'outbound' AND json_extract(payload, '$.channel') = ? LIMIT 1").get(channel);
@@ -272,8 +291,54 @@ export async function runDaemon(profiles: Profile[], opts: DaemonOptions = {}): 
             log(`slack: checking drafts failed: ${String((e as Error).message ?? e).slice(0, 300)}`);
           }
         }
-        intakeSlack(db);
+        const claimed = slackOn(profile) && s === first ? watchedThreads(db) : [];
+        const everyMs = realtime.view().state === "connected" ? WATCH_SAFETY_MS : WATCH_POLL_MS;
+        const all = watchRequested || Date.now() - lastWatch >= everyMs;
+        const toRead = all ? claimed : claimed.filter((w) => dueThreads.has(w.key));
+        if (toRead.length) {
+          if (all) {
+            watchRequested = false;
+            lastWatch = Date.now();
+          }
+          for (const w of toRead) dueThreads.delete(w.key);
+          try {
+            const added = await collectWatched(db, toRead);
+            if (added) log(`slack: ${added} new message(s) in claimed threads`);
+          } catch (e) {
+            log(`slack: reading claimed threads failed: ${String((e as Error).message ?? e).slice(0, 300)}`);
+          }
+        }
         const settings = loadSettings();
+        // handler desktop: sessions in the Claude desktop app take Slack through `sidekick wait` (desk.ts).
+        if (settings.handler === "desktop" && s === first) {
+          if (inboxHeld(db)) inboxLastHeld = Date.now();
+          else if (inboxLastHeld !== null && Date.now() - inboxLastHeld >= INBOX_LOST_MS) {
+            inboxLastHeld = null;
+            log("desk: the inbox stopped waiting");
+            notifyLocal(
+              t("sidekick：Slack inbox 断了", "sidekick: the Slack inbox stopped"),
+              t(
+                "Slack inbox 会话不在等了（Claude 桌面 app 重启会停掉所有后台等待）。回到那个会话说一句「继续」。",
+                "The Slack inbox session is no longer waiting (restarting the Claude desktop app stops every background wait). Go back to it and say \"continue\".",
+              ),
+            );
+          }
+        }
+        if (settings.handler === "sidekick") intakeSlack(db);
+        else if (s === first && Date.now() - strandedToldAt > 3600_000) {
+          const stranded = strandedInbox(db, inboxSkip());
+          if (stranded) {
+            strandedToldAt = Date.now();
+            log(`desk: ${stranded} inbox message(s) and no desktop session waiting`);
+            notifyLocal(
+              t("sidekick：Slack 消息没人接", "sidekick: Slack messages are waiting"),
+              t(
+                `${stranded} 条私信 / @你 在等 Claude 桌面 app 处理，但 Slack inbox 会话没在等。回到那个会话说一句「继续」，或者新开一个。`,
+                `${stranded} DM(s) / @-mention(s) wait for the Claude desktop app, but no Slack inbox session is waiting. Go back to it and say "continue", or start a new one.`,
+              ),
+            );
+          }
+        }
         const channels = {
           // The menu bar app shows its own notifications with buttons while it is open.
           macos: (settings.notifyMacos ?? profile.notify.macos) && Date.now() - lastClient > 60_000,

@@ -791,6 +791,7 @@ interface SettingsView {
   mode: "semi" | "full"; model: string | null; effort: string | null; root: string; runningRoot: string;
   realtime: boolean; pollMinutes: number | null; threadMergeHours: number | null; dmMergeHours: number | null;
   continueIn: "terminal" | "desktop";
+  handler: "sidekick" | "desktop";
   notifyMacos: boolean; notifySlackDm: boolean;
   skipUsers: string[]; skipChannels: string[]; workHours: { start: number; end: number; weekends: boolean } | null;
   autoFull: { windows: Array<{ start: number; end: number }>; weekends: boolean } | null;
@@ -1127,6 +1128,20 @@ function Settings({ state, focus, onBack, onLangChanged }: { state: State | null
               <button key={v} class={s.language === v ? "on" : ""} disabled={busy} onClick={() => s.language !== v && pickLanguage(v)}>{label}</button>
             ))}
           </div>
+        </Row>
+      </Group>
+
+      <Group title={t("谁来处理 Slack", "Who handles Slack")} note={noteFor("handler")}>
+        <Row
+          label={t("处理方", "Handled by")}
+          hint={s.handler === "sidekick"
+            ? t("sidekick 自己处理：每条私信 / @你 交给一个后台会话，起草回复等你在这里批。", "sidekick itself: each DM / @-mention goes to a background session, and its reply waits for your approval here.")
+            : t("Claude 桌面 app：sidekick 只收消息，桌面 app 里的 Slack inbox 会话用 sidekick wait --inbox 接，每个对话开一个会话处理。这里不再出审批卡。", "The Claude desktop app: sidekick only collects; a Slack inbox session in the desktop app takes messages with sidekick wait --inbox and opens a session per conversation. No approval cards here.")}
+        >
+          <select value={s.handler} disabled={busy} onChange={(e) => save("handler", { handler: (e.target as HTMLSelectElement).value }, t("已保存，下一轮采集生效。", "Saved: it takes effect from the next collect."))}>
+            <option value="sidekick">sidekick</option>
+            <option value="desktop">{t("Claude 桌面 app", "Claude desktop app")}</option>
+          </select>
         </Row>
       </Group>
 

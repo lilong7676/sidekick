@@ -450,6 +450,17 @@ describe("which Slack messages are mine", () => {
   test("no fallback to an unrelated message when the @ is not in view", async () => {
     expect(keys.some((k) => k.endsWith(":4.1"))).toBe(false);
   });
+
+  test("a person sending through an assistant app is no bot; a bot account is", async () => {
+    const viaAssistant: UnreadRich = { unread_channels: [
+      { id: "D2", is_im: true, messages: [{ ts: "8.1", user: "U2", bot_id: "B9", text: "帮忙 review 下这个 PR" }] },
+      { id: "D3", is_im: true, messages: [{ ts: "9.1", user: "UBOT", bot_id: "B8", text: "build failed" }] },
+    ] };
+    const botUser = (id: string) => ({ U2: false, UBOT: true } as Record<string, boolean>)[id];
+    expect(pickSlackMessages(viaAssistant, ME, names, botUser).map((p) => p.message.ts)).toEqual(["8.1"]);
+    // an author not looked up still counts as a bot
+    expect(pickSlackMessages(viaAssistant, ME, names)).toEqual([]);
+  });
 });
 
 describe("intake: Slack events become tasks", () => {
@@ -698,13 +709,15 @@ describe("channel names by id", () => {
 
 describe("what on the Slack socket means collect now", async () => {
   const { shouldCollect } = await import("../src/listener.ts");
-  test("others' DMs and @me, not mine, not bots, not edits", async () => {
+  test("others' DMs and @me, not mine, not edits; a bot_id with a person leaves it to the collect", async () => {
     const st = { droppedSinceHello: false };
     expect(shouldCollect({ type: "message", user: "U1", is_dm: true }, "UME", st)).toBe(true);
     expect(shouldCollect({ type: "message", user: "U1", mentions_me: true }, "UME", st)).toBe(true);
     expect(shouldCollect({ type: "message", user: "U1" }, "UME", st)).toBe(false);
     expect(shouldCollect({ type: "message", user: "UME", is_dm: true }, "UME", st)).toBe(false);
-    expect(shouldCollect({ type: "message", user: "U1", bot_id: "B1", is_dm: true }, "UME", st)).toBe(false);
+    // maybe a person sending through an assistant app: collectSlack looks the author up (isBotMessage)
+    expect(shouldCollect({ type: "message", user: "U1", bot_id: "B1", is_dm: true }, "UME", st)).toBe(true);
+    expect(shouldCollect({ type: "message", bot_id: "B1", is_dm: true }, "UME", st)).toBe(false);
     expect(shouldCollect({ type: "message", user: "U1", is_dm: true, changed: true }, "UME", st)).toBe(false);
     expect(shouldCollect({ type: "reaction_added", user: "U1" }, "UME", st)).toBe(false);
   });

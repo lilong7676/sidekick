@@ -25,6 +25,33 @@ export interface EventRow {
   text: string | null;
   received_at: number;
   task_id: string | null;
+  /** When a Claude desktop session took it through `sidekick wait` (desk.ts), instead of a task. */
+  delivered_at: number | null;
+  /**
+   * The waiter that took it ("inbox", "thread:<channel>:<ts>"); "skipped" when a rule left it out;
+   * "before-claim" for a reply older than its thread's claim; "mine" for my own message (kind "mine").
+   */
+  delivered_to: string | null;
+  /** Kind "mine" only: the user ids my message is addressed to, comma-separated (slack.ts pickThreadMessages). */
+  addressed: string | null;
+}
+
+/**
+ * A Claude desktop session waiting on `sidekick wait` (desk.ts): the inbox, or one thread it claimed.
+ * The claim outlives the wait process by desk.ts CLAIM_TTL_MS, so the session can work between waits.
+ */
+export interface WaiterRow {
+  /** "inbox", or "thread:<channel>:<thread ts>". */
+  key: string;
+  channel: string | null;
+  thread_ts: string | null;
+  /** Every reply in the thread wakes the session, not only DMs, @me and replies to me (desk.ts take). */
+  all_replies: number;
+  pid: number | null;
+  /** The thread is read from this Slack ts on (slack.ts collectWatched moves it on). */
+  since_ts: string | null;
+  created_at: number;
+  seen_at: number;
 }
 
 export interface TaskRow {
@@ -94,8 +121,8 @@ export function openDb(stateDir: string): Database {
   mkdirSync(stateDir, { recursive: true });
   const db = new Database(join(stateDir, "sidekick.db"));
   db.exec(`
-    PRAGMA journal_mode = WAL;
     PRAGMA busy_timeout = 5000;
+    PRAGMA journal_mode = WAL;
 
     CREATE TABLE IF NOT EXISTS events (
       id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -170,7 +197,22 @@ export function openDb(stateDir: string): Database {
     CREATE INDEX IF NOT EXISTS idx_approvals_key ON approvals(task_id, key);
 
     CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+
+    CREATE TABLE IF NOT EXISTS waiters (
+      key         TEXT PRIMARY KEY,
+      channel     TEXT,
+      thread_ts   TEXT,
+      all_replies INTEGER NOT NULL DEFAULT 0,
+      pid         INTEGER,
+      since_ts    TEXT,
+      created_at  INTEGER NOT NULL,
+      seen_at     INTEGER NOT NULL
+    );
   `);
+  const eventColumns = (db.prepare("PRAGMA table_info(events)").all() as Array<{ name: string }>).map((c) => c.name);
+  if (!eventColumns.includes("delivered_at")) db.exec("ALTER TABLE events ADD COLUMN delivered_at INTEGER");
+  if (!eventColumns.includes("delivered_to")) db.exec("ALTER TABLE events ADD COLUMN delivered_to TEXT");
+  if (!eventColumns.includes("addressed")) db.exec("ALTER TABLE events ADD COLUMN addressed TEXT");
   // Columns added after the first release: CREATE TABLE IF NOT EXISTS leaves an older ledger without them.
   const taskColumns = (db.prepare("PRAGMA table_info(tasks)").all() as Array<{ name: string }>).map((c) => c.name);
   for (const col of ["handed_off_at", "not_before", "muted_at"]) {

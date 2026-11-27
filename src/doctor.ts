@@ -6,6 +6,7 @@ import type { Database } from "bun:sqlite";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Profile } from "./config.ts";
+import { claimedThreads, inboxWaiting } from "./desk.ts";
 import { isUnwritten, readPersona } from "./persona.ts";
 import { t } from "./i18n.ts";
 import type { SlackStatus } from "./realtime.ts";
@@ -302,6 +303,23 @@ function ledgerCheck(db: Database | null): Body {
   return { status: "ok", detail: t(`${n} 个任务`, n === 1 ? "1 task" : `${n} tasks`) };
 }
 
+/** handler desktop: a session in the Claude desktop app has to be waiting on the inbox (desk.ts). */
+function deskCheck(db: Database | null, now: number): Body {
+  if (!db) return { status: "fail", detail: t("打不开账本（profile 没加载）", "Cannot open the ledger (no profile loaded)") };
+  const threads = claimedThreads(db, now);
+  if (inboxWaiting(db, now)) {
+    return { status: "ok", detail: t(`Slack inbox 会话在等；${threads} 个 thread 有会话认领`, `A Slack inbox session is waiting; ${threads} thread(s) claimed by a session`) };
+  }
+  return {
+    status: "warn",
+    detail: t("没有 Slack inbox 会话在等：私信和 @你 会攒着没人处理（有会话认领的 thread 不受影响）", "No Slack inbox session is waiting: DMs and @-mentions pile up unhandled (threads a session claimed are not affected)"),
+    fix: t(
+      "在 Claude 桌面 app 里回到 Slack inbox 会话说一句「继续」，或者新开一个，让它在后台跑 sidekick wait --inbox；不想用桌面 app 了就在 设置 → 谁来处理 Slack 切回 sidekick",
+      "In the Claude desktop app, go back to the Slack inbox session and say \"continue\", or start a new one, so it runs sidekick wait --inbox in the background. To stop using the desktop app, switch Settings → Who handles Slack back to sidekick",
+    ),
+  };
+}
+
 interface DaemonApi { ok: boolean; error?: string; slack?: SlackStatus; version?: string }
 
 /** From the CLI: ask the running daemon for its live state (and whether it answers at all). */
@@ -340,6 +358,7 @@ export async function runDoctor(input: DoctorInput): Promise<DoctorReport> {
       : []),
     ...(input.profile ? [check("persona", t("分身", "Persona"), () => personaCheck(input.profile!))] : []),
     ...(input.profile ? [check("ledger", t("账本", "Ledger"), () => ledgerCheck(input.db))] : []),
+    ...(input.profile && settings.handler === "desktop" ? [check("desk", t("Claude 桌面 app 接 Slack", "Slack in the Claude desktop app"), () => deskCheck(input.db, now))] : []),
   ]);
   return { at: Date.now(), checks };
 }

@@ -12,12 +12,13 @@ import { runGuard } from "./guard.ts";
 import { serveMcp } from "./mcp.ts";
 import { addManualTask, cancel, deleteTask, handback, takeover } from "./queries.ts";
 import { shellQuote } from "./runner.ts";
-import { collectSlack } from "./slack.ts";
-import { intakeSlack } from "./intake.ts";
+import { cachedMe, collectSlack, parsePermalink, permalink } from "./slack.ts";
+import { inboxSkip, intakeSlack, isClosing } from "./intake.ts";
+import { beat, claim, CLAIM_LOOKBACK_SEC, INBOX, INBOX_MAX_CONVERSATIONS, release, take, threadKey, WAIT_POLL_MS } from "./desk.ts";
 import { startTaskRun } from "./handle.ts";
 import { clip, log, setLogDir, VERSION } from "./util.ts";
 import { setLang, t } from "./i18n.ts";
-import { uiLang } from "./settings.ts";
+import { loadSettings, uiLang } from "./settings.ts";
 
 const argv = process.argv.slice(2);
 const cmd = argv[0];
@@ -59,6 +60,9 @@ const help = () => t(`sidekick — 本机的 agent 调度器
   sidekick handback <task> [--message 文字]   交还给 daemon 继续
   sidekick cancel <task>               取消；正在跑的会立刻停掉
   sidekick delete <task>               删除任务记录（运行、日志、审批卡、Slack 里的草稿）
+  sidekick wait --inbox               Claude 桌面 app 的会话在后台跑它：等到没人认领的私信 / @你（设置 → 谁来处理 Slack 选桌面 app 时），每条一行 JSON
+  sidekick wait --thread <链接> [--all-replies]   认领这个 thread 并等它的私信、@你和回你的话（你 @ 过或回复过的人接着回）；--all-replies：所有回复；被停掉就放开
+  sidekick release --thread <链接>     放开 thread：之后的消息回到 inbox 或 sidekick
   sidekick doctor                      体检：每一项不通过都给出修法（菜单栏面板 → 设置 → 诊断 是同一套）
   sidekick --version                   版本号
   全局：--profile <名字>`, `sidekick — a local agent dispatcher
@@ -76,6 +80,9 @@ const help = () => t(`sidekick — 本机的 agent 调度器
   sidekick handback <task> [--message text]   Hand back to the daemon to continue
   sidekick cancel <task>               Cancel; a running run is stopped at once
   sidekick delete <task>               Delete the task record (runs, logs, approval cards, the draft in Slack)
+  sidekick wait --inbox               Run in the background by a Claude desktop app session: waits for DMs / @-mentions nobody claimed (when Settings → Who handles Slack is the desktop app), one JSON line each
+  sidekick wait --thread <link> [--all-replies]   Claim this thread and wait for its DMs, @-mentions and replies to you (from people you @-ed or answered); --all-replies: every reply; stopped, it lets go
+  sidekick release --thread <link>     Let go of a thread: its messages go back to the inbox or sidekick
   sidekick doctor                      Diagnostics: every failing check says how to fix it (same as menu bar panel → Settings → Diagnostics)
   sidekick --version                   Version
   Global: --profile <name>`);
@@ -234,6 +241,20 @@ async function main(): Promise<void> {
       return;
     }
 
+    case "wait":
+      return waitForSlack();
+
+    case "release": {
+      const { db } = ctx();
+      const link = parsePermalink(flag("thread") ?? "");
+      if (!link) throw new Error(t("用法：sidekick release --thread <Slack 链接>", "Usage: sidekick release --thread <Slack link>"));
+      const released = release(db, threadKey(link.channel, link.threadTs ?? link.ts));
+      console.log(released
+        ? t("已放开这个 thread：之后的私信 / @你 回到 inbox 或 sidekick。", "Thread released: its DMs / @-mentions go back to the inbox or sidekick.")
+        : t("这个 thread 没有被认领。", "Nobody had claimed this thread."));
+      return;
+    }
+
     case "doctor": {
       let profile: Profile | null = null;
       let profileError: string | undefined;
@@ -257,6 +278,91 @@ async function main(): Promise<void> {
 
     default:
       console.log(help());
+  }
+}
+
+/**
+ * `sidekick wait`: what a Claude desktop session runs in the background (desk.ts). Returns with one JSON
+ * line per message once there is something for it: exit 0. Exit 2: --timeout passed; exit 3: another
+ * session took the thread over. Killed, it gives its claim up.
+ */
+async function waitForSlack(): Promise<void> {
+  const { db } = ctx();
+  const pid = process.pid;
+  const link = flag("thread");
+  const minutes = flag("timeout") === undefined ? null : Number(flag("timeout"));
+  if (minutes !== null && !(minutes > 0)) throw new Error(t("--timeout 要是正数（分钟）", "--timeout must be a positive number of minutes"));
+  let key: string;
+  let skip: (ev: EventRow) => boolean;
+  let max: number | undefined;
+  if (link !== undefined) {
+    const p = parsePermalink(link);
+    if (!p) throw new Error(t("--thread 要给一个 Slack 消息链接", "--thread needs a Slack message link"));
+    const root = p.threadTs ?? p.ts;
+    key = threadKey(p.channel, root);
+    claim(db, { key, channel: p.channel, threadTs: root, allReplies: has("all-replies"), pid, sinceTs: String(Date.now() / 1000 - CLAIM_LOOKBACK_SEC) });
+    skip = (ev) => isClosing(ev.text);
+  } else if (has("inbox")) {
+    if (loadSettings().handler !== "desktop") {
+      throw new Error(t(
+        "现在由 sidekick 自己处理 Slack，inbox 收不到消息。要交给 Claude 桌面 app，在面板 设置 → 谁来处理 Slack 选「Claude 桌面 app」。",
+        "sidekick handles Slack itself now, so the inbox gets nothing. To hand Slack to the Claude desktop app, choose it under Settings → Who handles Slack in the panel.",
+      ));
+    }
+    key = INBOX;
+    claim(db, { key, pid });
+    skip = inboxSkip();
+    max = Number(flag("max") ?? INBOX_MAX_CONVERSATIONS);
+  } else {
+    throw new Error(t(
+      "用法：sidekick wait --inbox [--max 3] [--timeout 分钟] | sidekick wait --thread <Slack 链接> [--all-replies] [--timeout 分钟]",
+      "Usage: sidekick wait --inbox [--max 3] [--timeout minutes] | sidekick wait --thread <Slack link> [--all-replies] [--timeout minutes]",
+    ));
+  }
+  for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"] as const) {
+    process.on(sig, () => {
+      release(db, key, pid);
+      process.exit(143);
+    });
+  }
+  const me = cachedMe(db);
+  const until = minutes === null ? Infinity : Date.now() + minutes * 60_000;
+  for (;;) {
+    let alive: boolean;
+    let events: EventRow[];
+    try {
+      alive = beat(db, key, pid);
+      events = alive ? take(db, key, { skip, maxConversations: max }) : [];
+    } catch (e) {
+      // The daemon and the other waits share the ledger: a busy moment is no reason to stop waiting.
+      if (!/database is locked|SQLITE_BUSY/i.test(String((e as Error).message ?? e))) throw e;
+      await Bun.sleep(WAIT_POLL_MS);
+      continue;
+    }
+    if (!alive) {
+      console.error(t("另一个会话接手了这个 thread，这里不再等。", "Another session took this thread over; this one stops waiting."));
+      process.exit(3);
+    }
+    if (events.length) {
+      for (const ev of events) {
+        console.log(JSON.stringify({
+          kind: ev.kind,
+          link: me && ev.channel && ev.ts ? permalink(me, ev.channel, ev.ts, ev.thread_ts) : null,
+          channel: ev.channel,
+          channel_name: ev.channel_name,
+          thread_ts: ev.thread_ts,
+          ts: ev.ts,
+          user: ev.user_name ?? ev.user_id,
+          text: ev.text,
+        }));
+      }
+      process.exit(0);
+    }
+    if (Date.now() >= until) {
+      console.error(t(`${minutes} 分钟内没有新消息。`, `No new message in ${minutes} min.`));
+      process.exit(2);
+    }
+    await Bun.sleep(WAIT_POLL_MS);
   }
 }
 

@@ -8,7 +8,7 @@
 
 import type { Database } from "bun:sqlite";
 import type { Profile } from "./config.ts";
-import { getMeta, setMeta } from "./db.ts";
+import { getMeta, setMeta, type WaiterRow } from "./db.ts";
 import { cleanEnv, clip, log, runProcess, parseJsonLoose, SLACKCLI } from "./util.ts";
 
 const MAX_TEXT = 2000;
@@ -130,6 +130,40 @@ export interface UnreadRich {
 }
 export interface Picked { kind: "dm" | "mention"; key: string; channel: string; channelName: string | null; message: SlackMessage }
 
+const BOT_USERS = "slack.bot_users";
+
+/**
+ * Whether a message comes from a bot. Its bot_id alone does not say: a person who sends through an
+ * assistant app (Slack's Claude, an in-house assistant) posts as themselves with the app's bot_id, the
+ * same as a bot's own reply looks (2026-11-27). So the author's account decides (users info is_bot,
+ * botUsersOf). An author not looked up counts as a bot, as every bot_id did before.
+ */
+export function isBotMessage(m: SlackMessage, botUser: (id: string) => boolean | undefined): boolean {
+  if (m.subtype === "bot_message" || !m.user) return true;
+  if (!m.bot_id) return false;
+  return botUser(m.user) !== false;
+}
+
+/** The authors of messages that carry a bot_id: those whose account botUsersOf has to look up. */
+export const botIdAuthors = (messages: SlackMessage[]) => messages.filter((m) => m.bot_id && m.user).map((m) => m.user!);
+
+/** Whether these authors are bot accounts, from the ledger's cache or Slack (once per author). */
+export async function botUsersOf(db: Database, ids: Iterable<string>): Promise<(id: string) => boolean | undefined> {
+  const cache = JSON.parse(getMeta(db, BOT_USERS) ?? "{}") as Record<string, boolean>;
+  let changed = false;
+  for (const id of new Set(ids)) {
+    if (id in cache) continue;
+    try {
+      cache[id] = Boolean((await slackJson<{ is_bot?: boolean }>(["users", "info", id, "--json"]))?.is_bot);
+      changed = true;
+    } catch (e) {
+      log(`slack: could not tell whether ${id} is a bot: ${String((e as Error).message ?? e).slice(0, 200)}`);
+    }
+  }
+  if (changed) setMeta(db, BOT_USERS, JSON.stringify(cache));
+  return (id) => cache[id];
+}
+
 /**
  * Which unread messages are mine to handle. Only two kinds (decided 2026-11-13):
  *   - a 1:1 DM to me (its threads included)
@@ -138,9 +172,14 @@ export interface Picked { kind: "dm" | "mention"; key: string; channel: string; 
  * group-DM chatter — is ignored. Pure, so it is unit-tested. Channel names it cannot know from
  * the payload come back null for the caller to look up.
  */
-export function pickSlackMessages(rich: UnreadRich, meId: string, channelName: (id: string) => string | null): Picked[] {
+export function pickSlackMessages(
+  rich: UnreadRich,
+  meId: string,
+  channelName: (id: string) => string | null,
+  botUser: (id: string) => boolean | undefined = () => undefined,
+): Picked[] {
   const nameOf = new Map((rich.users ?? []).map((u) => [u.id, u.real_name || u.name || u.id]));
-  const human = (m: SlackMessage) => !m.bot_id && m.subtype !== "bot_message" && m.user !== meId;
+  const human = (m: SlackMessage) => !isBotMessage(m, botUser) && m.user !== meId;
   const mentionsMe = (m: SlackMessage) => (m.text ?? "").includes(`<@${meId}>`);
   const out: Picked[] = [];
 
@@ -205,7 +244,11 @@ export async function collectSlack(profile: Profile, db: Database): Promise<numb
     "--max-conversations", String(cfg.maxConversations), "--limit", "20"]);
   const nameOf = new Map((rich.users ?? []).map((u) => [u.id, u.real_name || u.name || u.id]));
 
-  const picked = pickSlackMessages(rich, me.userId, cachedChannelName(db)).filter((p) => Number(p.message.ts) >= Number(since));
+  const botUser = await botUsersOf(db, botIdAuthors([
+    ...(rich.unread_channels ?? []).flatMap((c) => c.messages ?? []),
+    ...(rich.threads?.items ?? []).flatMap((t) => t.unread_replies ?? []),
+  ]));
+  const picked = pickSlackMessages(rich, me.userId, cachedChannelName(db), botUser).filter((p) => Number(p.message.ts) >= Number(since));
   for (const p of picked) {
     if (p.kind === "mention" && !p.channelName) p.channelName = await channelName(db, p.channel);
   }
@@ -220,6 +263,93 @@ export async function collectSlack(profile: Profile, db: Database): Promise<numb
     const res = insert.run(p.kind, p.key, p.channel, p.channelName, m.ts, m.thread_ts ?? null, m.user ?? null,
       m.user ? nameOf.get(m.user) ?? null : null, clip(m.text, MAX_TEXT), Date.now());
     added += res.changes;
+  }
+  return added;
+}
+
+/** One message worth keeping from a claimed thread (pickThreadMessages). */
+export interface ThreadMessage {
+  /** "mine": my own message, kept to know whose reply is to me. The rest: someone else's. */
+  kind: "mine" | "reply" | "mention" | "dm";
+  ts: string;
+  user: string;
+  text: string;
+  /** For "mine": who it is addressed to, the people it @s and the author of the message it answers. */
+  addressed: string[];
+  /** Someone else's message from before the thread was claimed: kept as context, wakes nobody. */
+  beforeClaim: boolean;
+}
+
+/**
+ * What to keep from a claimed thread's messages, read from the watermark on (collectWatched): my own
+ * messages with whom each addresses, and everyone else's replies. Bots are left out (isBotMessage), and so is the
+ * thread's first message (it is no reply), though its author counts as the one my first reply answers.
+ * `lastAuthor`: who wrote the latest kept message before this read. Pure, so it is unit-tested.
+ */
+export function pickThreadMessages(
+  messages: SlackMessage[],
+  meId: string,
+  w: { channel: string; thread_ts: string; since_ts: string | null; created_at: number },
+  lastAuthor: string | null,
+  botUser: (id: string) => boolean | undefined = () => undefined,
+): ThreadMessage[] {
+  const out: ThreadMessage[] = [];
+  let prev = lastAuthor;
+  for (const m of [...messages].sort((a, b) => Number(a.ts) - Number(b.ts))) {
+    if (isBotMessage(m, botUser) || !m.user) continue;
+    const fresh = !w.since_ts || Number(m.ts) > Number(w.since_ts);
+    if (m.user === meId) {
+      const addressed = mentionedUsers(m.text ?? "");
+      addressed.delete(meId);
+      if (prev && prev !== meId) addressed.add(prev);
+      if (fresh) out.push({ kind: "mine", ts: m.ts, user: m.user, text: m.text ?? "", addressed: [...addressed], beforeClaim: false });
+    } else if (fresh && m.ts !== w.thread_ts) {
+      const kind = w.channel.startsWith("D") ? "dm" : (m.text ?? "").includes(`<@${meId}>`) ? "mention" : "reply";
+      out.push({ kind, ts: m.ts, user: m.user, text: m.text ?? "", addressed: [], beforeClaim: Number(m.ts) * 1000 <= w.created_at });
+    }
+    prev = m.user;
+  }
+  return out;
+}
+
+/**
+ * Read the threads Claude desktop sessions claimed (desk.ts) from their watermark on, and keep what
+ * pickThreadMessages picks as events: other people's replies, for the session to be woken by those to
+ * me (or all of them, with --all-replies), and my own messages, which say who I am waiting on.
+ */
+export async function collectWatched(db: Database, threads: WaiterRow[]): Promise<number> {
+  const me = await whoami(db);
+  const channelNameOf = cachedChannelName(db);
+  const insert = db.prepare(`
+    INSERT OR IGNORE INTO events
+      (source, kind, dedupe_key, channel, channel_name, ts, thread_ts, user_id, user_name, text, received_at, delivered_at, delivered_to, addressed)
+    VALUES ('slack', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  // Who wrote the latest message kept from before this read: the one my first new message may answer.
+  const lastAuthorOf = db.prepare(`
+    SELECT user_id FROM events WHERE channel = ? AND (thread_ts = ? OR ts = ?) AND user_id IS NOT NULL AND CAST(ts AS REAL) <= CAST(? AS REAL)
+    ORDER BY CAST(ts AS REAL) DESC LIMIT 1`);
+  let added = 0;
+  for (const w of threads) {
+    const { channel, thread_ts: threadTs } = w;
+    if (!channel || !threadTs) continue;
+    const args = ["conversations", "read", channel, "--thread-ts", threadTs, "--limit", "100"];
+    if (w.since_ts) args.push("--oldest", w.since_ts);
+    const data = await slackJson<{ messages?: SlackMessage[]; users?: Array<{ id: string; name?: string; real_name?: string }> }>(args);
+    const nameOf = new Map((data.users ?? []).map((u) => [u.id, u.real_name || u.name || u.id]));
+    const lastAuthor = (lastAuthorOf.get(channel, threadTs, threadTs, w.since_ts ?? "0") as { user_id: string } | null)?.user_id ?? null;
+    const botUser = await botUsersOf(db, botIdAuthors(data.messages ?? []));
+    const picked = pickThreadMessages(data.messages ?? [], me.userId, { channel, thread_ts: threadTs, since_ts: w.since_ts, created_at: w.created_at }, lastAuthor, botUser);
+    const now = Date.now();
+    db.transaction(() => {
+      for (const p of picked) {
+        // Mine and the replies from before the claim are kept as context only: delivered at once, to nobody.
+        const settled = p.kind === "mine" ? "mine" : p.beforeClaim ? "before-claim" : null;
+        added += insert.run(p.kind, `slack:${channel}:${p.ts}`, channel, channelNameOf(channel), p.ts, threadTs, p.user,
+          nameOf.get(p.user) ?? null, clip(p.text, MAX_TEXT), now, settled ? now : null, settled, p.kind === "mine" ? p.addressed.join(",") : null).changes;
+      }
+    }).immediate();
+    const latest = (data.messages ?? []).reduce<string | null>((max, m) => (!max || Number(m.ts) > Number(max) ? m.ts : max), w.since_ts);
+    if (latest && latest !== w.since_ts) db.prepare("UPDATE waiters SET since_ts = ? WHERE key = ?").run(latest, w.key);
   }
   return added;
 }
@@ -279,7 +409,7 @@ export async function myMessageSince(db: Database, channel: string, threadTs: st
   if (threadTs) args.push("--thread-ts", threadTs);
   const data = await slackJson<{ messages?: Array<{ ts: string; user?: string; bot_id?: string; text?: string }> }>(args);
   const mine = (data.messages ?? [])
-    .filter((m) => m.user === me.userId && !m.bot_id && Number(m.ts) > sinceSec) // a thread read always includes its parent
+    .filter((m) => m.user === me.userId && Number(m.ts) > sinceSec) // a thread read always includes its parent
     .sort((a, b) => Number(a.ts) - Number(b.ts));
   return mine.length ? mine[0].text ?? "" : null;
 }

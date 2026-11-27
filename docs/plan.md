@@ -118,6 +118,8 @@ new → queued → running ─┬→ done / closed
 | Jira | `acli jira workitem search --jql '<profile jql> AND updated >= "<上次>"' --json`，命中的单再用 `view` / `comment list` 看变了什么 | key + 最新评论 id + 状态 | acli 已 OAuth 登录。search 的 JSON 不带 updated 字段，所以靠 JQL 的时间窗 + 二次查询 |
 | 手动 | app 输入框，或 `sidekick add "<文字或链接>"` | 无 | 一期测试主要靠它 |
 
+**机器人按发信人账号判断**（2026-11-27，会话 5da78574；`slack.ts` 的 `isBotMessage`）。有人通过助手 app 代发消息（Slack 里的 Claude、内部的助手），消息会带上那个 app 的 `bot_id`，但发信人是本人，和真正的 bot 回复在消息上看不出区别。所以带 `bot_id` 的消息先查发信人账号（`users info` 的 `is_bot`），不是机器人账号就当人发的处理；每个账号只查一次，缓存在账本的 meta 里。查不到的仍当机器人。实时 socket 上带 `bot_id` 但有发信人的消息也会触发采集，由采集时来判断。
+
 **实时：`slackcli listen`**（2026-11-13，2026-11-16 改成可选）。开了实时模式时，daemon 常驻一个 `slackcli listen` 子进程。listen 连的是 Slack 网页版自己用的事件 websocket，移植自 slk（github.com/luoxiu/slk），已推到我的 fork lilong7676/slackcli 的 `feat/listen` 分支。sidekick 在 package.json 里把 slackcli 锁到这个分支上的一个 commit（具体是哪个以 package.json 为准），daemon 和 agent 都通过 `bin/slackcli` 调用这一份，不依赖机器上装的版本，方便同事装。
 
 - **触发**：别人私信我、或 @ 我的新消息一到，去抖 2 秒后立刻跑一次采集，把 daemon 主循环提前唤醒。断线重连后补采一次。轮询（`pollMinutes`）保留，兜底用。
@@ -177,6 +179,19 @@ emoji 选一个工作区里很少有人用的，最好是自定义的。Slack �
 - **重放和重试时，不让 agent 看到旧结论。** 账本里上一轮的草稿和判断只给 app 显示，不进 prompt，也不通过任何命令暴露（Phase 0 ③ v2 实测：agent 会照抄旧草稿）。
 
 **等待与唤醒。** agent 在需要等的地方调用 `sidekick.wait_for`，参数是 `{key, condition, timeout, note}`，比如等 PR 合并、等部署完成、等对方回复，然后结束这一轮，进程退出，只把唤醒条件存进账本。daemon 收到匹配的事件后，先用固定命令确认条件真的满足（比如 `gh pr view --json state` 确认已合并），再执行 `claude -p --resume <session_id>`，带上事件摘要接着跑。这一步不经过模型，不满足就继续等，不花钱（借鉴 nanoclaw 的唤醒前脚本）。超时就唤醒 agent，或者通知我，由路由配置决定。
+
+**交给 Claude 桌面 app（`handler: desktop`）**（2026-11-26，使用者提出，会话 5da78574；`desk.ts`）。使用者主要在 Claude 桌面 app 里干活，很少在面板里批卡，所以 Slack 可以整个交给桌面 app：sidekick 只采集，桌面 app 里的会话处理。设置 → 谁来处理 Slack 切换，默认仍是 sidekick。
+
+- **桌面 app 只能自己来取。** `claude --desktop` 不接受 prompt，开新会话、往已有会话里发消息都不行（CLI 2.1.330 实测：`--desktop doesn't take a prompt yet`）。所以由会话在后台跑 `sidekick wait`，有事就返回，会话被唤醒。
+- **两种等法。**
+  - `sidekick wait --inbox`：没人认领的私信和 @我。只在 `handler: desktop` 时可用，否则和 intake 抢消息。一个 inbox 会话收着，每个对话出一张「新会话」卡：桌面 app 不许后台唤醒的回合直接开会话，只能出卡，由使用者点开。一次最多交 3 个对话（`INBOX_MAX_CONVERSATIONS`），因为一回合最多提 3 张卡。
+  - `sidekick wait --thread <链接> [--all-replies]`：认领这个 thread。两种 handler 下都生效：这个 thread 的私信、@我和回我的话都交给这个会话，不进 inbox，也不建任务。「回我的话」（2026-11-27，使用者提出，会话 5da78574）：我在 thread 里最近一条发言之后，这条发言 @ 过的人、或它回复的那条消息的作者接着回的，就算回我；对方回我常常不带 @，只收 @我 会漏。带 `--all-replies` 时，thread 里所有人的回复都叫醒会话，给 `/slack-auto-reply` 这种每条都要接的场景用。为此 daemon 会读所有被认领的 thread（`slack.ts` 的 `collectWatched`），连同我自己的发言（记为 `mine`，存下它点名的人）一起记下；新认领往回读 24 小时，找到我在等谁回。实时 socket 正常时，只读 socket 报了新消息的那个 thread，另外每 5 分钟把所有认领的 thread 读一遍兜底；socket 断了就每 30 秒全读一遍。这样认领十几个 thread 也远在 Slack 限流以内。替代工作区里原来自己轮询 slackcli 的脚本。
+- **认领。** 等待时每 2 秒续一次心跳（`waiters` 表）。最后一次心跳后 1 小时内仍算认领，会话在两次等待之间干活时 thread 不会掉回 inbox。等待进程被停掉（会话归档、后台任务停止）时立刻放开。同一个 thread 后来的等待者接手，前一个下次续心跳时发现后退出（exit 3）。
+- **交付。** 事件记下 `delivered_at` / `delivered_to`，谁先拿到算谁的，不会交两次。十几个等待和 daemon 共用一个账本，交付用 immediate 事务：先读后写的普通事务在 WAL 模式下拿不到写锁会直接报 `database is locked`，不等 busy_timeout（2026-11-27 实测，8 个等待加 2 个写入并发，三分之二的轮次报错）。等待遇到账本忙也只是下一轮再试，不退出。一个对话最新一条满 30 秒才交（`DESK_QUIET_MS`），连发几条只唤醒一次。跳过规则（人、频道、收尾话）照旧，被跳过的记 `delivered_to = 'skipped'`，不唤醒任何人。
+- **没人接时提醒。** `handler: desktop` 下有两种提醒，诊断里也有一项：
+  - inbox 断了时弹一次系统通知。「断了」指它的等待进程被停掉（认领立刻放开），或者 10 分钟没续心跳（`inboxHeld`），并且持续 30 秒以上；只是重挂一下等待不算。桌面 app 重启会停掉所有后台等待，会话也不会被唤醒，要使用者回到 inbox 说一句「继续」。
+  - inbox 里有消息等了 5 分钟以上、又没有 inbox 会话在等时，也弹一次，最多一小时一次。
+- **切回 sidekick 时**，没交出去的消息由 intake 照常建成任务。
 
 ## 6. 执行器
 

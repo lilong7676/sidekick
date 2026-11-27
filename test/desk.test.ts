@@ -1,0 +1,228 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { getTask, openDb, type EventRow } from "../src/db.ts";
+import {
+  beat, claim, CLAIM_TTL_MS, claimOf, DESK_QUIET_MS, INBOX, INBOX_ALIVE_MS, INBOX_GONE_MS, INBOX_STALE_MS, inboxHeld, release, strandedInbox, take, threadKey, watchedThreads,
+} from "../src/desk.ts";
+import { intakeSlack, isClosing } from "../src/intake.ts";
+import { shouldCollect } from "../src/listener.ts";
+import { pickThreadMessages } from "../src/slack.ts";
+
+const freshDb = () => openDb(mkdtempSync(join(tmpdir(), "sidekick-desk-")));
+const RULES = { thread: null, dm: 2, skipUsers: [], skipChannels: [], workHours: null };
+
+/** A Slack event `ageSec` seconds old (by its Slack ts) at `now`. */
+function event(db: ReturnType<typeof openDb>, now: number, ev: Partial<EventRow> & { ageSec?: number }): number {
+  const ts = ev.ts ?? `${Math.floor(now / 1000 - (ev.ageSec ?? 120))}.${String(Math.floor(Math.random() * 1e6)).padStart(6, "0")}`;
+  return Number(db.prepare(`INSERT INTO events (source, kind, dedupe_key, channel, ts, thread_ts, user_id, user_name, text, received_at)
+    VALUES ('slack', ?, ?, ?, ?, ?, 'U1', 'Ann', ?, ?)`)
+    .run(ev.kind ?? "mention", `slack:${ev.channel ?? "C1"}:${ts}`, ev.channel ?? "C1", ts, ev.thread_ts ?? null, ev.text ?? "<@UME> look", ev.received_at ?? now - (ev.ageSec ?? 120) * 1000)
+    .lastInsertRowid);
+}
+
+const row = (db: ReturnType<typeof openDb>, id: number) => db.prepare("SELECT * FROM events WHERE id = ?").get(id) as EventRow;
+
+describe("a thread claimed by a desktop session", () => {
+  test("its messages go to the session, not to a sidekick task", () => {
+    const db = freshDb();
+    const now = Date.now();
+    claim(db, { key: threadKey("C1", "100.000001"), channel: "C1", threadTs: "100.000001", pid: 1 }, now);
+    const inThread = event(db, now, { thread_ts: "100.000001" });
+    const elsewhere = event(db, now, { thread_ts: "200.000001" });
+    expect(intakeSlack(db, RULES, new Date(now))).toBe(1);
+    expect(row(db, inThread).task_id).toBeNull();
+    expect(row(db, elsewhere).task_id).not.toBeNull();
+
+    const got = take(db, threadKey("C1", "100.000001"), { now });
+    expect(got.map((e) => e.id)).toEqual([inThread]);
+    expect(row(db, inThread).delivered_to).toBe(threadKey("C1", "100.000001"));
+    expect(take(db, threadKey("C1", "100.000001"), { now })).toEqual([]); // never twice
+  });
+
+  test("a message that starts the claimed thread belongs to it too", () => {
+    const db = freshDb();
+    const now = Date.now();
+    claim(db, { key: threadKey("C1", "100.000001"), channel: "C1", threadTs: "100.000001", pid: 1 }, now);
+    const root = event(db, now, { ts: "100.000001" });
+    expect(take(db, threadKey("C1", "100.000001"), { now }).map((e) => e.id)).toEqual([root]);
+  });
+
+  test("a claim nobody renewed for an hour lets go: the thread is sidekick's again", () => {
+    const db = freshDb();
+    const now = Date.now();
+    claim(db, { key: threadKey("C1", "100.000001"), channel: "C1", threadTs: "100.000001", pid: 1 }, now - CLAIM_TTL_MS - 1);
+    const ev = event(db, now, { thread_ts: "100.000001" });
+    intakeSlack(db, RULES, new Date(now));
+    expect(row(db, ev).task_id).not.toBeNull();
+  });
+
+  test("the latest waiter takes the thread over; the one before stops", () => {
+    const db = freshDb();
+    const key = threadKey("C1", "100.000001");
+    claim(db, { key, channel: "C1", threadTs: "100.000001", pid: 1 });
+    claim(db, { key, channel: "C1", threadTs: "100.000001", pid: 2 });
+    expect(beat(db, key, 1)).toBe(false);
+    expect(beat(db, key, 2)).toBe(true);
+    expect(release(db, key, 1)).toBe(false); // a stale waiter cannot drop someone else's claim
+    expect(release(db, key, 2)).toBe(true);
+    expect(claimOf(db, { channel: "C1", ts: "1.1", thread_ts: "100.000001" })).toBeNull();
+  });
+
+  test("every claimed thread is read, and a renewed claim keeps where its read got to", () => {
+    const db = freshDb();
+    const key = threadKey("C1", "100.000001");
+    claim(db, { key, channel: "C1", threadTs: "100.000001", pid: 1, sinceTs: "500.0" });
+    expect(watchedThreads(db).map((w) => w.since_ts)).toEqual(["500.0"]);
+    db.prepare("UPDATE waiters SET since_ts = '650.0'").run(); // collectWatched moved on
+    claim(db, { key, channel: "C1", threadTs: "100.000001", allReplies: true, pid: 3, sinceTs: "700.0" });
+    expect(watchedThreads(db).map((w) => w.since_ts)).toEqual(["650.0"]);
+  });
+
+  test("replies reach the thread's session only, never the inbox or a task", () => {
+    const db = freshDb();
+    const now = Date.now();
+    const reply = event(db, now, { kind: "reply", thread_ts: "100.000001", text: "done, take a look" });
+    intakeSlack(db, RULES, new Date(now));
+    expect(row(db, reply).task_id).toBeNull();
+    claim(db, { key: INBOX, pid: 9 }, now);
+    expect(take(db, INBOX, { now })).toEqual([]);
+    claim(db, { key: threadKey("C1", "100.000001"), channel: "C1", threadTs: "100.000001", allReplies: true, pid: 1 }, now);
+    expect(take(db, threadKey("C1", "100.000001"), { now }).map((e) => e.id)).toEqual([reply]);
+  });
+
+  test("without --all-replies, only a reply from someone my latest message addressed wakes the session", () => {
+    const db = freshDb();
+    const now = Date.now();
+    const key = threadKey("C1", "100.000001");
+    claim(db, { key, channel: "C1", threadTs: "100.000001", pid: 1 }, now);
+    // I asked U1 something; U1 answers without an @, U2 chats on.
+    db.prepare(`INSERT INTO events (source, kind, dedupe_key, channel, ts, thread_ts, user_id, text, received_at, delivered_at, delivered_to, addressed)
+      VALUES ('slack', 'mine', 'slack:C1:mine', 'C1', ?, '100.000001', 'UME', '<@U1> when does it merge?', ?, ?, 'mine', 'U1')`)
+      .run(String(now / 1000 - 600), now, now);
+    const answer = event(db, now, { kind: "reply", thread_ts: "100.000001", text: "mid December" });
+    const chat = db.prepare(`INSERT INTO events (source, kind, dedupe_key, channel, ts, thread_ts, user_id, text, received_at)
+      VALUES ('slack', 'reply', 'slack:C1:chat', 'C1', ?, '100.000001', 'U2', 'lunch?', ?)`).run(String(now / 1000 - 300), now).lastInsertRowid;
+    expect(take(db, key, { now }).map((e) => e.id)).toEqual([answer]);
+    expect(row(db, Number(chat)).delivered_to).toBe("skipped");
+  });
+
+  test("a reply before any message of mine in the thread is not to me", () => {
+    const db = freshDb();
+    const now = Date.now();
+    claim(db, { key: threadKey("C1", "100.000001"), channel: "C1", threadTs: "100.000001", pid: 1 }, now);
+    event(db, now, { kind: "reply", thread_ts: "100.000001", text: "fyi" });
+    expect(take(db, threadKey("C1", "100.000001"), { now })).toEqual([]);
+  });
+});
+
+describe("picking what to keep from a claimed thread", () => {
+  const w = { channel: "C1", thread_ts: "100.000000", since_ts: "100.000000", created_at: 300_000 };
+  const msg = (ts: string, user: string, text = "", extra: Record<string, string> = {}) => ({ ts, user, text, ...extra });
+
+  test("my message addresses the people it @s and the author of the message it answers", () => {
+    const got = pickThreadMessages([
+      msg("100.000000", "U9", "root"),
+      msg("200.000000", "U2", "question for leo"),
+      msg("400.000000", "UME", "<@U1> can you check? cc <@UME>"),
+      msg("500.000000", "U1", "sure"),
+    ], "UME", w, null);
+    const mine = got.find((m) => m.kind === "mine")!;
+    expect(mine.addressed.sort()).toEqual(["U1", "U2"]);
+    expect(got.map((m) => m.kind)).toEqual(["reply", "mine", "reply"]);
+  });
+
+  test("the thread's first message is no reply, bots are left out, an @ to me is a mention", () => {
+    const got = pickThreadMessages([
+      msg("100.000000", "U9", "root"),
+      msg("400.000000", "U3", "build done", { bot_id: "B1" }),
+      msg("500.000000", "U1", "<@UME> look"),
+    ], "UME", w, null);
+    expect(got.map((m) => [m.kind, m.user])).toEqual([["mention", "U1"]]);
+  });
+
+  test("a reply sent through an assistant app counts when its author is a person", () => {
+    const got = pickThreadMessages([msg("500.000000", "U1", "sure", { bot_id: "B9" })], "UME", w, null, (id) => (id === "U1" ? false : undefined));
+    expect(got.map((m) => [m.kind, m.user])).toEqual([["reply", "U1"]]);
+  });
+
+  test("replies from before the claim are kept as context only, and the last author carries over a read", () => {
+    const got = pickThreadMessages([msg("250.000000", "U2", "old"), msg("400.000000", "UME", "ok")], "UME", w, null);
+    expect(got[0].beforeClaim).toBe(true);
+    const next = pickThreadMessages([msg("600.000000", "UME", "and this?")], "UME", { ...w, since_ts: "500.000000" }, "U4");
+    expect(next[0].addressed).toEqual(["U4"]);
+  });
+});
+
+describe("the desktop inbox", () => {
+  test("takes what nobody claimed, once each conversation has gone quiet", () => {
+    const db = freshDb();
+    const now = Date.now();
+    const old = event(db, now, { thread_ts: "100.000001", ageSec: 120 });
+    event(db, now, { thread_ts: "200.000001", ageSec: (DESK_QUIET_MS / 1000) / 2 }); // still being written
+    claim(db, { key: threadKey("C1", "300.000001"), channel: "C1", threadTs: "300.000001", pid: 1 }, now);
+    event(db, now, { thread_ts: "300.000001", ageSec: 120 }); // claimed by a session
+    expect(take(db, INBOX, { now }).map((e) => e.id)).toEqual([old]);
+  });
+
+  test("a conversation comes whole, and at most a few conversations at a time", () => {
+    const db = freshDb();
+    const now = Date.now();
+    const a1 = event(db, now, { thread_ts: "100.000001", ageSec: 300 });
+    const a2 = event(db, now, { thread_ts: "100.000001", ageSec: 200 });
+    const b = event(db, now, { channel: "D1", kind: "dm", text: "hi", ageSec: 250 });
+    event(db, now, { thread_ts: "400.000001", ageSec: 100 });
+    expect(take(db, INBOX, { now, maxConversations: 2 }).map((e) => e.id).sort()).toEqual([a1, a2, b].sort());
+    expect(take(db, INBOX, { now, maxConversations: 2 })).toHaveLength(1);
+  });
+
+  test("a message a rule leaves out wakes nobody", () => {
+    const db = freshDb();
+    const now = Date.now();
+    const thanks = event(db, now, { channel: "D1", kind: "dm", text: "谢谢！", ageSec: 120 });
+    expect(take(db, INBOX, { now, skip: (ev) => isClosing(ev.text) })).toEqual([]);
+    expect(row(db, thanks).delivered_to).toBe("skipped");
+  });
+
+  test("messages left with no inbox waiting are counted for a reminder", () => {
+    const db = freshDb();
+    const now = Date.now();
+    event(db, now, { thread_ts: "100.000001", received_at: now - INBOX_STALE_MS - 1 });
+    event(db, now, { thread_ts: "200.000001", received_at: now - 1000 });
+    const none = () => false;
+    expect(strandedInbox(db, none, now)).toBe(1);
+    claim(db, { key: INBOX, pid: 9 }, now - INBOX_ALIVE_MS + 1000);
+    expect(strandedInbox(db, none, now)).toBe(0);
+  });
+
+  test("the inbox is gone when its wait is stopped, not while it is busy between two waits", () => {
+    const db = freshDb();
+    const now = Date.now();
+    claim(db, { key: INBOX, pid: 9 }, now - INBOX_ALIVE_MS - 60_000); // busy handling messages for a while
+    expect(inboxHeld(db, now)).toBe(true);
+    expect(inboxHeld(db, now + INBOX_GONE_MS)).toBe(false); // never came back
+    release(db, INBOX, 9); // its wait was stopped: the desktop app restarted
+    expect(inboxHeld(db, now)).toBe(false);
+  });
+
+  test("a task already made from a message is not handed over", () => {
+    const db = freshDb();
+    const now = Date.now();
+    event(db, now, { thread_ts: "100.000001" });
+    intakeSlack(db, RULES, new Date(now));
+    expect(take(db, INBOX, { now })).toEqual([]);
+    expect(getTask(db, (db.prepare("SELECT task_id FROM events").get() as { task_id: string }).task_id)).not.toBeNull();
+  });
+});
+
+describe("the Slack socket and watched threads", () => {
+  test("someone else's reply in a watched thread means collect now", () => {
+    const state = { droppedSinceHello: false };
+    const watched = (c: string, ts: string) => c === "C1" && ts === "100.000001";
+    const line = { type: "message", channel_id: "C1", thread_ts: "100.000001", user: "U1", is_dm: false, mentions_me: false };
+    expect(shouldCollect(line, "UME", state, watched)).toBe(true);
+    expect(shouldCollect({ ...line, thread_ts: "200.000001" }, "UME", state, watched)).toBe(false);
+    expect(shouldCollect({ ...line, user: "UME" }, "UME", state, watched)).toBe(false);
+  });
+});

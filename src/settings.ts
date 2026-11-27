@@ -3,7 +3,7 @@
 //
 //   settings.json   mode (semi / full), model, effort,    — read on every tick / run, no restart
 //                   realtime, pollMinutes, how long a conversation keeps its task (thread / DM),
-//                   where 「在 Claude 里继续」 opens, notifications (macOS / Slack DM to me),
+//                   where 「在 Claude 里继续」 opens, who works on Slack (sidekick / desktop), notifications (macOS / Slack DM to me),
 //                   what not to work on (people, channels, off-hours), full mode on a timetable
 //   config.yaml     the workspace folder (profile root)  — needs a daemon restart
 
@@ -47,6 +47,12 @@ const SettingsSchema = z.object({
    * app, which cannot fork (claude refuses --desktop with --fork-session).
    */
   continueIn: z.enum(["terminal", "desktop"]).default("terminal"),
+  /**
+   * Who works on Slack (desk.ts). sidekick: each DM / @me becomes a task run by claude -p. desktop:
+   * sidekick only collects; sessions in the Claude desktop app take the messages through
+   * `sidekick wait --inbox`. Either way, a thread a session claimed (`sidekick wait --thread`) goes to it.
+   */
+  handler: z.enum(["sidekick", "desktop"]).default("sidekick"),
   /**
    * What not to work on (intake.ts): messages from these people, @-mentions in these channels (Slack
    * ids). They still become tasks, closed as skipped, so I can see them and run one anyway.
@@ -127,7 +133,7 @@ export function uiLang(s: Pick<Settings, "language"> = loadSettings()): Lang {
 
 export interface SettingsPatch {
   mode?: unknown; model?: unknown; effort?: unknown; realtime?: unknown; pollMinutes?: unknown;
-  threadMergeHours?: unknown; dmMergeHours?: unknown; continueIn?: unknown;
+  threadMergeHours?: unknown; dmMergeHours?: unknown; continueIn?: unknown; handler?: unknown;
   notifyMacos?: unknown; notifySlackDm?: unknown;
   skipUsers?: unknown; skipChannels?: unknown; workHours?: unknown; autoFull?: unknown; signReplies?: unknown;
   language?: unknown;
@@ -147,6 +153,7 @@ export function updateSettings(patch: SettingsPatch, file = SETTINGS_FILE): Sett
   if (patch.threadMergeHours !== undefined) next.threadMergeHours = patch.threadMergeHours;
   if (patch.dmMergeHours !== undefined) next.dmMergeHours = patch.dmMergeHours;
   if (patch.continueIn !== undefined) next.continueIn = patch.continueIn;
+  if (patch.handler !== undefined) next.handler = patch.handler;
   for (const k of ["skipUsers", "skipChannels", "workHours", "autoFull"] as const) {
     if (patch[k] !== undefined) next[k] = patch[k];
   }

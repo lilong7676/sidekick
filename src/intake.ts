@@ -1,10 +1,13 @@
 // From collected Slack events to tasks.
 //
 // Collection already keeps only DMs to me and messages that @ me (slack.ts), so every event
-// becomes a task: no separate triage stage (decided 2026-11-13). The agent decides whether to
+// becomes a task: no separate triage stage (decided 2026-11-13). Not when a Claude desktop session
+// handles Slack (desk.ts): with handler desktop the daemon does not call intake at all, and in either
+// handler a thread a session claimed stays with it. The agent decides whether to
 // reply. Nothing is put on the message in Slack while it is handled (no reaction, decided 2026-11-16).
 
 import type { Database } from "bun:sqlite";
+import { claimOf } from "./desk.ts";
 import { getTask, setTaskStatus, type EventRow } from "./db.ts";
 import { t } from "./i18n.ts";
 import { loadSettings } from "./settings.ts";
@@ -58,6 +61,9 @@ function skipReason(ev: EventRow, rules: IntakeRules): string | null {
   }
   return null;
 }
+
+/** For desk.ts: whether a rule leaves a message out of the desktop inbox, as it would a new task. */
+export const inboxSkip = (rules: IntakeRules = rulesFromSettings()) => (ev: EventRow): boolean => skipReason(ev, rules) !== null;
 
 /**
  * A conversation's run waits this long after its latest message, so a burst ("怎么回事~", "哈哈",
@@ -129,7 +135,9 @@ export function findJoinableTask(db: Database, ev: EventRow, windows: MergeWindo
 
 /** Turn every new Slack event into a task, or a follow-up on its conversation's task. Returns tasks created. */
 export function intakeSlack(db: Database, rules: IntakeRules = rulesFromSettings(), now = new Date()): number {
-  const fresh = db.prepare("SELECT * FROM events WHERE source = 'slack' AND task_id IS NULL ORDER BY ts").all() as EventRow[];
+  // Not: what a Claude desktop session has taken or claimed (desk.ts), nor every-reply events (only for its watcher).
+  const fresh = (db.prepare("SELECT * FROM events WHERE source = 'slack' AND task_id IS NULL AND delivered_at IS NULL AND kind != 'reply' ORDER BY ts").all() as EventRow[])
+    .filter((ev) => !claimOf(db, ev, now.getTime()));
   const hold = nextWorkStart(now, rules.workHours);
   let created = 0;
   for (const ev of fresh) {

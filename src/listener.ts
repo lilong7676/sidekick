@@ -16,13 +16,20 @@ export interface ListenLine {
   changed?: boolean;
   error?: string;
   user_id?: string;
+  thread_ts?: string;
 }
 
 /**
  * Whether a socket line should trigger a collect: someone else's new message that is a DM to
- * me or @-mentions me, or a fresh connection after a drop (catch up on what was missed).
+ * me, @-mentions me, or lands in a thread a desktop session watches (desk.ts), or a fresh
+ * connection after a drop (catch up on what was missed).
  */
-export function shouldCollect(line: ListenLine, me: string, state: { droppedSinceHello: boolean }): boolean {
+export function shouldCollect(
+  line: ListenLine,
+  me: string,
+  state: { droppedSinceHello: boolean },
+  watched: (channel: string, threadTs: string) => boolean = () => false,
+): boolean {
   if (line.type === "disconnected") {
     state.droppedSinceHello = true;
     return false;
@@ -32,14 +39,16 @@ export function shouldCollect(line: ListenLine, me: string, state: { droppedSinc
     state.droppedSinceHello = false;
     return catchUp;
   }
-  if (line.type !== "message" || line.changed || line.bot_id) return false;
+  // A bot_id with a user may be a person sending through an assistant app: collectSlack decides (isBotMessage).
+  if (line.type !== "message" || line.changed) return false;
   if (!line.user || line.user === me) return false;
+  if (line.channel_id && line.thread_ts && watched(line.channel_id, line.thread_ts)) return true;
   return Boolean(line.is_dm || line.mentions_me);
 }
 
 /** My own new message: maybe a reply sidekick drafted, sent from Slack (approvals.ts reconcileDrafts). */
 export function isMyMessage(line: ListenLine, me: string): boolean {
-  return line.type === "message" && !line.changed && !line.bot_id && Boolean(me) && line.user === me && Boolean(line.channel_id);
+  return line.type === "message" && !line.changed && Boolean(me) && line.user === me && Boolean(line.channel_id);
 }
 
 /** What the connection did, for realtime.ts to judge its health. */
@@ -57,6 +66,8 @@ export interface ListenerOptions {
   onCollect: (reason: string) => void;
   /** Fires on each message I post, with its channel. */
   onMine?: (channel: string) => void;
+  /** Whether a desktop session watches this thread for every reply (desk.ts). */
+  watched?: (channel: string, threadTs: string) => boolean;
   onStatus: (status: ListenerStatus) => void;
   debounceMs?: number;
 }
@@ -108,7 +119,7 @@ export function startListener(opts: ListenerOptions): Listener {
             log(`listener: disconnected: ${String(line.error ?? "").slice(0, 200)}`);
             opts.onStatus({ type: "disconnected", error: String(line.error ?? "") });
           }
-          if (shouldCollect(line, opts.me(), state)) trigger(line.type === "hello" ? "reconnected" : "new message");
+          if (shouldCollect(line, opts.me(), state, opts.watched)) trigger(line.type === "hello" ? "reconnected" : "new message");
           if (isMyMessage(line, opts.me())) opts.onMine?.(line.channel_id!);
         }
       }

@@ -103,6 +103,8 @@ export interface RealtimeOptions {
   onCollect: (reason: string) => void;
   /** I posted a message (in this channel). */
   onMine?: (channel: string) => void;
+  /** Whether a desktop session watches this thread for every reply (desk.ts). */
+  watched?: (channel: string, threadTs: string) => boolean;
   /** The socket was given up on. Once per episode, not on every failed retry. */
   onFallback: (reason: string) => void;
   /** For tests. */
@@ -163,6 +165,7 @@ export class Realtime {
       me: this.o.me,
       onCollect: this.o.onCollect,
       onMine: this.o.onMine,
+      watched: this.o.watched,
       onStatus: (s) => {
         if (this.listener === listener) this.onStatus(s); // ignore a stopped listener's last words
       },
