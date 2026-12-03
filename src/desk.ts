@@ -11,11 +11,12 @@
 //                     never to the inbox or a task (in either handler). A reply is to me when it comes
 //                     from someone my latest message before it addressed: a person it @s, or the author
 //                     of the message it answers. With --all-replies, every reply in it. The daemon reads
-//                     every claimed thread (slack.ts collectWatched) to see those replies.
+//                     every claimed thread (slack.ts collectWatched) to see those replies. Repeat it to
+//                     claim several threads in one wait: one process per session, not per thread.
 //
 // A waiter renews a heartbeat while it waits. A thread stays claimed for CLAIM_TTL_MS after the last
 // one, so its session can work between two waits; a wait that is killed (session archived, background
-// task stopped) gives the claim up at once.
+// task stopped) gives its claims up at once.
 
 import type { Database } from "bun:sqlite";
 import type { EventRow, WaiterRow } from "./db.ts";
@@ -182,6 +183,23 @@ export function take(db: Database, key: string, o: TakeOptions = {}): EventRow[]
     for (const ev of chosen) mark.run(now, key, ev.id);
     return chosen;
   }).immediate();
+}
+
+export interface Poll {
+  events: EventRow[];
+  /** Keys another waiter took over (or someone released): the wait ends, and nothing was taken. */
+  lost: string[];
+}
+
+/**
+ * One look by a wait that holds `keys`: renew every heartbeat first, then take what is ready on each.
+ * A key it no longer holds ends the wait before anything is taken, so a delivery is never cut in half.
+ */
+export function poll(db: Database, keys: string[], pid: number, o: TakeOptions = {}): Poll {
+  const now = o.now ?? Date.now();
+  const lost = keys.filter((key) => !beat(db, key, pid, now));
+  if (lost.length) return { events: [], lost };
+  return { events: keys.flatMap((key) => take(db, key, { ...o, now })), lost };
 }
 
 /** Inbox messages left waiting with no inbox session to take them, for the daemon to tell me. */

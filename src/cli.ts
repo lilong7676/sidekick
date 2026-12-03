@@ -14,7 +14,7 @@ import { addManualTask, cancel, deleteTask, handback, takeover } from "./queries
 import { shellQuote } from "./runner.ts";
 import { cachedMe, collectSlack, parsePermalink, permalink } from "./slack.ts";
 import { inboxSkip, intakeSlack, isClosing } from "./intake.ts";
-import { beat, claim, CLAIM_LOOKBACK_SEC, INBOX, INBOX_MAX_CONVERSATIONS, release, take, threadKey, WAIT_POLL_MS } from "./desk.ts";
+import { claim, CLAIM_LOOKBACK_SEC, INBOX, INBOX_MAX_CONVERSATIONS, poll, type Poll, release, threadKey, WAIT_POLL_MS } from "./desk.ts";
 import { startTaskRun } from "./handle.ts";
 import { clip, log, setLogDir, VERSION } from "./util.ts";
 import { setLang, t } from "./i18n.ts";
@@ -28,6 +28,8 @@ function flag(name: string): string | undefined {
   const i = argv.indexOf(`--${name}`);
   return i >= 0 ? argv[i + 1] : undefined;
 }
+/** Every value of a flag given more than once (`--thread a --thread b`). */
+const flags = (name: string) => argv.flatMap((a, k) => (a === `--${name}` && argv[k + 1] !== undefined ? [argv[k + 1]!] : []));
 const has = (name: string) => argv.includes(`--${name}`);
 const positional = (i: number) => argv.filter((a, k) => k > 0 && !a.startsWith("--") && !argv[k - 1]?.startsWith("--"))[i];
 
@@ -61,7 +63,7 @@ const help = () => t(`sidekick — 本机的 agent 调度器
   sidekick cancel <task>               取消；正在跑的会立刻停掉
   sidekick delete <task>               删除任务记录（运行、日志、审批卡、Slack 里的草稿）
   sidekick wait --inbox               Claude 桌面 app 的会话在后台跑它：等到没人认领的私信 / @你（设置 → 谁来处理 Slack 选桌面 app 时），每条一行 JSON
-  sidekick wait --thread <链接> [--all-replies]   认领这个 thread 并等它的私信、@你和回你的话（你 @ 过或回复过的人接着回）；--all-replies：所有回复；被停掉就放开
+  sidekick wait --thread <链接> [--thread <链接> …] [--all-replies]   认领这些 thread 并等它们的私信、@你和回你的话（你 @ 过或回复过的人接着回）；一个会话盯几个 thread 就写几个 --thread，只占一个进程；--all-replies：所有回复；被停掉就放开
   sidekick release --thread <链接>     放开 thread：之后的消息回到 inbox 或 sidekick
   sidekick doctor                      体检：每一项不通过都给出修法（菜单栏面板 → 设置 → 诊断 是同一套）
   sidekick --version                   版本号
@@ -81,7 +83,7 @@ const help = () => t(`sidekick — 本机的 agent 调度器
   sidekick cancel <task>               Cancel; a running run is stopped at once
   sidekick delete <task>               Delete the task record (runs, logs, approval cards, the draft in Slack)
   sidekick wait --inbox               Run in the background by a Claude desktop app session: waits for DMs / @-mentions nobody claimed (when Settings → Who handles Slack is the desktop app), one JSON line each
-  sidekick wait --thread <link> [--all-replies]   Claim this thread and wait for its DMs, @-mentions and replies to you (from people you @-ed or answered); --all-replies: every reply; stopped, it lets go
+  sidekick wait --thread <link> [--thread <link> …] [--all-replies]   Claim these threads and wait for their DMs, @-mentions and replies to you (from people you @-ed or answered); a session watching several threads repeats --thread and runs one process; --all-replies: every reply; stopped, it lets go
   sidekick release --thread <link>     Let go of a thread: its messages go back to the inbox or sidekick
   sidekick doctor                      Diagnostics: every failing check says how to fix it (same as menu bar panel → Settings → Diagnostics)
   sidekick --version                   Version
@@ -284,23 +286,38 @@ async function main(): Promise<void> {
 /**
  * `sidekick wait`: what a Claude desktop session runs in the background (desk.ts). Returns with one JSON
  * line per message once there is something for it: exit 0. Exit 2: --timeout passed; exit 3: another
- * session took the thread over. Killed, it gives its claim up.
+ * session took one of its threads over (named on stderr; the rest stay claimed for the session to wait
+ * on again). Killed, it gives its claims up.
  */
 async function waitForSlack(): Promise<void> {
   const { db } = ctx();
   const pid = process.pid;
-  const link = flag("thread");
+  const links = flags("thread");
   const minutes = flag("timeout") === undefined ? null : Number(flag("timeout"));
   if (minutes !== null && !(minutes > 0)) throw new Error(t("--timeout 要是正数（分钟）", "--timeout must be a positive number of minutes"));
-  let key: string;
+  if (links.length && has("inbox")) {
+    throw new Error(t(
+      "--inbox 和 --thread 分开等：inbox 会话只收 inbox，thread 由处理它的会话认领",
+      "Wait for --inbox and --thread separately: the inbox session takes only the inbox, and a thread is claimed by the session handling it",
+    ));
+  }
+  /** What the wait holds: key → how to name it to the session. */
+  const held = new Map<string, string>();
   let skip: (ev: EventRow) => boolean;
   let max: number | undefined;
-  if (link !== undefined) {
-    const p = parsePermalink(link);
-    if (!p) throw new Error(t("--thread 要给一个 Slack 消息链接", "--thread needs a Slack message link"));
-    const root = p.threadTs ?? p.ts;
-    key = threadKey(p.channel, root);
-    claim(db, { key, channel: p.channel, threadTs: root, allReplies: has("all-replies"), pid, sinceTs: String(Date.now() / 1000 - CLAIM_LOOKBACK_SEC) });
+  if (links.length) {
+    const threads = links.map((link) => {
+      const p = parsePermalink(link);
+      if (!p) throw new Error(t(`--thread 要给 Slack 消息链接：${link}`, `--thread needs a Slack message link: ${link}`));
+      return { link, channel: p.channel, root: p.threadTs ?? p.ts };
+    });
+    const sinceTs = String(Date.now() / 1000 - CLAIM_LOOKBACK_SEC);
+    for (const { link, channel, root } of threads) {
+      const key = threadKey(channel, root);
+      if (held.has(key)) continue;
+      held.set(key, link);
+      claim(db, { key, channel, threadTs: root, allReplies: has("all-replies"), pid, sinceTs });
+    }
     skip = (ev) => isClosing(ev.text);
   } else if (has("inbox")) {
     if (loadSettings().handler !== "desktop") {
@@ -309,40 +326,42 @@ async function waitForSlack(): Promise<void> {
         "sidekick handles Slack itself now, so the inbox gets nothing. To hand Slack to the Claude desktop app, choose it under Settings → Who handles Slack in the panel.",
       ));
     }
-    key = INBOX;
-    claim(db, { key, pid });
+    held.set(INBOX, "inbox");
+    claim(db, { key: INBOX, pid });
     skip = inboxSkip();
     max = Number(flag("max") ?? INBOX_MAX_CONVERSATIONS);
   } else {
     throw new Error(t(
-      "用法：sidekick wait --inbox [--max 3] [--timeout 分钟] | sidekick wait --thread <Slack 链接> [--all-replies] [--timeout 分钟]",
-      "Usage: sidekick wait --inbox [--max 3] [--timeout minutes] | sidekick wait --thread <Slack link> [--all-replies] [--timeout minutes]",
+      "用法：sidekick wait --inbox [--max 3] [--timeout 分钟] | sidekick wait --thread <Slack 链接> [--thread <Slack 链接> …] [--all-replies] [--timeout 分钟]",
+      "Usage: sidekick wait --inbox [--max 3] [--timeout minutes] | sidekick wait --thread <Slack link> [--thread <Slack link> …] [--all-replies] [--timeout minutes]",
     ));
   }
+  const keys = [...held.keys()];
   for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"] as const) {
     process.on(sig, () => {
-      release(db, key, pid);
+      for (const key of keys) release(db, key, pid);
       process.exit(143);
     });
   }
   const me = cachedMe(db);
   const until = minutes === null ? Infinity : Date.now() + minutes * 60_000;
   for (;;) {
-    let alive: boolean;
-    let events: EventRow[];
+    let r: Poll;
     try {
-      alive = beat(db, key, pid);
-      events = alive ? take(db, key, { skip, maxConversations: max }) : [];
+      r = poll(db, keys, pid, { skip, maxConversations: max });
     } catch (e) {
       // The daemon and the other waits share the ledger: a busy moment is no reason to stop waiting.
       if (!/database is locked|SQLITE_BUSY/i.test(String((e as Error).message ?? e))) throw e;
       await Bun.sleep(WAIT_POLL_MS);
       continue;
     }
-    if (!alive) {
-      console.error(t("另一个会话接手了这个 thread，这里不再等。", "Another session took this thread over; this one stops waiting."));
+    if (r.lost.length) {
+      for (const key of r.lost) {
+        console.error(t(`另一个会话接手了 ${held.get(key)}，这里不再等它。`, `Another session took ${held.get(key)} over; this wait lets it go.`));
+      }
       process.exit(3);
     }
+    const events = r.events;
     if (events.length) {
       for (const ev of events) {
         console.log(JSON.stringify({

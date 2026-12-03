@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getTask, openDb, type EventRow } from "../src/db.ts";
 import {
-  beat, claim, CLAIM_TTL_MS, claimOf, DESK_QUIET_MS, INBOX, INBOX_ALIVE_MS, INBOX_GONE_MS, INBOX_STALE_MS, inboxHeld, release, strandedInbox, take, threadKey, watchedThreads,
+  beat, claim, CLAIM_TTL_MS, claimOf, DESK_QUIET_MS, INBOX, INBOX_ALIVE_MS, INBOX_GONE_MS, INBOX_STALE_MS, inboxHeld, poll, release, strandedInbox, take, threadKey, watchedThreads,
 } from "../src/desk.ts";
 import { intakeSlack, isClosing } from "../src/intake.ts";
 import { shouldCollect } from "../src/listener.ts";
@@ -114,6 +114,37 @@ describe("a thread claimed by a desktop session", () => {
     claim(db, { key: threadKey("C1", "100.000001"), channel: "C1", threadTs: "100.000001", pid: 1 }, now);
     event(db, now, { kind: "reply", thread_ts: "100.000001", text: "fyi" });
     expect(take(db, threadKey("C1", "100.000001"), { now })).toEqual([]);
+  });
+});
+
+describe("one wait holding several threads", () => {
+  const A = threadKey("C1", "100.000001");
+  const B = threadKey("C2", "200.000001");
+  const claimBoth = (db: ReturnType<typeof openDb>, now: number) => {
+    claim(db, { key: A, channel: "C1", threadTs: "100.000001", pid: 1 }, now - 60_000);
+    claim(db, { key: B, channel: "C2", threadTs: "200.000001", pid: 1 }, now - 60_000);
+  };
+
+  test("news in any of its threads wakes it, and every claim is renewed", () => {
+    const db = freshDb();
+    const now = Date.now();
+    claimBoth(db, now);
+    const inB = event(db, now, { channel: "C2", thread_ts: "200.000001" });
+    const r = poll(db, [A, B], 1, { now });
+    expect([r.events.map((e) => e.id), r.lost]).toEqual([[inB], []]);
+    expect(row(db, inB).delivered_to).toBe(B);
+    expect(watchedThreads(db, now).map((w) => w.seen_at)).toEqual([now, now]);
+  });
+
+  test("a thread another session took over ends the wait before anything is taken", () => {
+    const db = freshDb();
+    const now = Date.now();
+    claimBoth(db, now);
+    claim(db, { key: A, channel: "C1", threadTs: "100.000001", pid: 2 }, now);
+    const inB = event(db, now, { channel: "C2", thread_ts: "200.000001" });
+    expect(poll(db, [A, B], 1, { now })).toEqual({ events: [], lost: [A] });
+    expect(row(db, inB).delivered_at).toBeNull(); // left for the wait the session starts next
+    expect(claimOf(db, { channel: "C2", ts: "1.1", thread_ts: "200.000001" }, now)?.pid).toBe(1);
   });
 });
 
