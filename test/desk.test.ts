@@ -17,9 +17,15 @@ const RULES = { thread: null, dm: 2, skipUsers: [], skipChannels: [], workHours:
 function event(db: ReturnType<typeof openDb>, now: number, ev: Partial<EventRow> & { ageSec?: number }): number {
   const ts = ev.ts ?? `${Math.floor(now / 1000 - (ev.ageSec ?? 120))}.${String(Math.floor(Math.random() * 1e6)).padStart(6, "0")}`;
   return Number(db.prepare(`INSERT INTO events (source, kind, dedupe_key, channel, ts, thread_ts, user_id, user_name, text, received_at)
-    VALUES ('slack', ?, ?, ?, ?, ?, 'U1', 'Ann', ?, ?)`)
-    .run(ev.kind ?? "mention", `slack:${ev.channel ?? "C1"}:${ts}`, ev.channel ?? "C1", ts, ev.thread_ts ?? null, ev.text ?? "<@UME> look", ev.received_at ?? now - (ev.ageSec ?? 120) * 1000)
+    VALUES ('slack', ?, ?, ?, ?, ?, ?, 'Ann', ?, ?)`)
+    .run(ev.kind ?? "mention", `slack:${ev.channel ?? "C1"}:${ts}`, ev.channel ?? "C1", ts, ev.thread_ts ?? null, ev.user_id ?? "U1", ev.text ?? "<@UME> look", ev.received_at ?? now - (ev.ageSec ?? 120) * 1000)
     .lastInsertRowid);
+}
+
+/** My own message in thread 100.000001 of C1, as collectWatched keeps it: kind "mine", delivered to nobody. */
+function mine(db: ReturnType<typeof openDb>, ts: string, addressed: string): void {
+  db.prepare(`INSERT INTO events (source, kind, dedupe_key, channel, ts, thread_ts, user_id, text, received_at, delivered_at, delivered_to, addressed)
+    VALUES ('slack', 'mine', ?, 'C1', ?, '100.000001', 'UME', 'mine', 0, 0, 'mine', ?)`).run(`slack:C1:${ts}`, ts, addressed);
 }
 
 const row = (db: ReturnType<typeof openDb>, id: number) => db.prepare("SELECT * FROM events WHERE id = ?").get(id) as EventRow;
@@ -98,14 +104,34 @@ describe("a thread claimed by a desktop session", () => {
     const key = threadKey("C1", "100.000001");
     claim(db, { key, channel: "C1", threadTs: "100.000001", pid: 1 }, now);
     // I asked U1 something; U1 answers without an @, U2 chats on.
-    db.prepare(`INSERT INTO events (source, kind, dedupe_key, channel, ts, thread_ts, user_id, text, received_at, delivered_at, delivered_to, addressed)
-      VALUES ('slack', 'mine', 'slack:C1:mine', 'C1', ?, '100.000001', 'UME', '<@U1> when does it merge?', ?, ?, 'mine', 'U1')`)
-      .run(String(now / 1000 - 600), now, now);
-    const answer = event(db, now, { kind: "reply", thread_ts: "100.000001", text: "mid December" });
-    const chat = db.prepare(`INSERT INTO events (source, kind, dedupe_key, channel, ts, thread_ts, user_id, text, received_at)
-      VALUES ('slack', 'reply', 'slack:C1:chat', 'C1', ?, '100.000001', 'U2', 'lunch?', ?)`).run(String(now / 1000 - 300), now).lastInsertRowid;
+    mine(db, String(now / 1000 - 600), "U1");
+    const answer = event(db, now, { kind: "reply", thread_ts: "100.000001", text: "mid December", ageSec: 120 });
+    const chat = event(db, now, { kind: "reply", thread_ts: "100.000001", user_id: "U2", text: "lunch?", ageSec: 300 });
     expect(take(db, key, { now }).map((e) => e.id)).toEqual([answer]);
-    expect(row(db, Number(chat)).delivered_to).toBe("skipped");
+    expect(row(db, chat).delivered_to).toBe("skipped");
+  });
+
+  test("in a thread I started, anyone's reply to my first message is to me, @ or not", () => {
+    const db = freshDb();
+    const now = Date.now();
+    const key = threadKey("C1", "100.000001");
+    claim(db, { key, channel: "C1", threadTs: "100.000001", pid: 1 }, now);
+    mine(db, "100.000001", ""); // my question opens the thread and @s nobody
+    const answer = event(db, now, { kind: "reply", thread_ts: "100.000001", user_id: "U2", text: "known issue, rebooting fixes it" });
+    expect(take(db, key, { now }).map((e) => e.id)).toEqual([answer]);
+  });
+
+  test("once I answer someone after my first message, only they reply to me", () => {
+    const db = freshDb();
+    const now = Date.now();
+    const key = threadKey("C1", "100.000001");
+    claim(db, { key, channel: "C1", threadTs: "100.000001", pid: 1 }, now);
+    mine(db, "100.000001", "");
+    mine(db, String(now / 1000 - 600), "U1"); // I answered U1
+    const chat = event(db, now, { kind: "reply", thread_ts: "100.000001", user_id: "U2", text: "same here", ageSec: 300 });
+    const answer = event(db, now, { kind: "reply", thread_ts: "100.000001", user_id: "U1", text: "try again now", ageSec: 120 });
+    expect(take(db, key, { now }).map((e) => e.id)).toEqual([answer]);
+    expect(row(db, chat).delivered_to).toBe("skipped");
   });
 
   test("a reply before any message of mine in the thread is not to me", () => {
@@ -162,6 +188,11 @@ describe("picking what to keep from a claimed thread", () => {
     const mine = got.find((m) => m.kind === "mine")!;
     expect(mine.addressed.sort()).toEqual(["U1", "U2"]);
     expect(got.map((m) => m.kind)).toEqual(["reply", "mine", "reply"]);
+  });
+
+  test("my own first message of the thread is kept as mine, with the thread's ts", () => {
+    const got = pickThreadMessages([msg("100.000000", "UME", "anyone seen this?"), msg("500.000000", "U1", "yes")], "UME", { ...w, since_ts: "50.000000" }, null);
+    expect(got.map((m) => [m.kind, m.ts])).toEqual([["mine", w.thread_ts], ["reply", "500.000000"]]);
   });
 
   test("the thread's first message is no reply, bots are left out, an @ to me is a mention", () => {

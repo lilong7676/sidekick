@@ -63,7 +63,7 @@ const help = () => t(`sidekick — 本机的 agent 调度器
   sidekick cancel <task>               取消；正在跑的会立刻停掉
   sidekick delete <task>               删除任务记录（运行、日志、审批卡、Slack 里的草稿）
   sidekick wait --inbox               Claude 桌面 app 的会话在后台跑它：等到没人认领的私信 / @你（设置 → 谁来处理 Slack 选桌面 app 时），每条一行 JSON
-  sidekick wait --thread <链接> [--thread <链接> …] [--all-replies]   认领这些 thread 并等它们的私信、@你和回你的话（你 @ 过或回复过的人接着回）；一个会话盯几个 thread 就写几个 --thread，只占一个进程；--all-replies：所有回复；被停掉就放开
+  sidekick wait --thread <链接> [--thread <链接> …] [--all-replies]   认领这些 thread 并等它们的私信、@你和回你的话（你 @ 过或回复过的人接着回；你发起的 thread 谁回都算）；一个会话盯几个 thread 就写几个 --thread，只占一个进程；--all-replies：所有回复；被停掉就放开
   sidekick release --thread <链接>     放开 thread：之后的消息回到 inbox 或 sidekick
   sidekick doctor                      体检：每一项不通过都给出修法（菜单栏面板 → 设置 → 诊断 是同一套）
   sidekick --version                   版本号
@@ -83,7 +83,7 @@ const help = () => t(`sidekick — 本机的 agent 调度器
   sidekick cancel <task>               Cancel; a running run is stopped at once
   sidekick delete <task>               Delete the task record (runs, logs, approval cards, the draft in Slack)
   sidekick wait --inbox               Run in the background by a Claude desktop app session: waits for DMs / @-mentions nobody claimed (when Settings → Who handles Slack is the desktop app), one JSON line each
-  sidekick wait --thread <link> [--thread <link> …] [--all-replies]   Claim these threads and wait for their DMs, @-mentions and replies to you (from people you @-ed or answered); a session watching several threads repeats --thread and runs one process; --all-replies: every reply; stopped, it lets go
+  sidekick wait --thread <link> [--thread <link> …] [--all-replies]   Claim these threads and wait for their DMs, @-mentions and replies to you (from people you @-ed or answered; anyone, in a thread you started); a session watching several threads repeats --thread and runs one process; --all-replies: every reply; stopped, it lets go
   sidekick release --thread <link>     Let go of a thread: its messages go back to the inbox or sidekick
   sidekick doctor                      Diagnostics: every failing check says how to fix it (same as menu bar panel → Settings → Diagnostics)
   sidekick --version                   Version
