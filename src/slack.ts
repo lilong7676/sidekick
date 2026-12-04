@@ -8,7 +8,7 @@
 
 import type { Database } from "bun:sqlite";
 import type { Profile } from "./config.ts";
-import { getMeta, setMeta, type WaiterRow } from "./db.ts";
+import { ANYONE, type EventRow, getMeta, setMeta, type WaiterRow } from "./db.ts";
 import { cleanEnv, clip, log, runProcess, parseJsonLoose, SLACKCLI } from "./util.ts";
 
 const MAX_TEXT = 2000;
@@ -274,7 +274,10 @@ export interface ThreadMessage {
   ts: string;
   user: string;
   text: string;
-  /** For "mine": who it is addressed to, the people it @s and the author of the message it answers. */
+  /**
+   * For "mine": who my turn is addressed to (my messages in a row are one turn): the people any of them
+   * @s and the author of the message the turn answers, or ANYONE when the turn opens the thread.
+   */
   addressed: string[];
   /** Someone else's message from before the thread was claimed: kept as context, wakes nobody. */
   beforeClaim: boolean;
@@ -284,30 +287,35 @@ export interface ThreadMessage {
  * What to keep from a claimed thread's messages, read from the watermark on (collectWatched): my own
  * messages with whom each addresses, and everyone else's replies. Bots are left out (isBotMessage), and so is the
  * thread's first message (it is no reply), though its author counts as the one my first reply answers.
- * `lastAuthor`: who wrote the latest kept message before this read. Pure, so it is unit-tested.
+ * `last`: the latest kept message before this read, so a turn of mine that began before it carries on.
+ * Pure, so it is unit-tested.
  */
 export function pickThreadMessages(
   messages: SlackMessage[],
   meId: string,
   w: { channel: string; thread_ts: string; since_ts: string | null; created_at: number },
-  lastAuthor: string | null,
+  last: Pick<EventRow, "user_id" | "addressed"> | null,
   botUser: (id: string) => boolean | undefined = () => undefined,
 ): ThreadMessage[] {
   const out: ThreadMessage[] = [];
-  let prev = lastAuthor;
+  // My turn so far (null while someone else spoke last), and who spoke before it.
+  let turn = last?.user_id === meId ? new Set(last.addressed?.split(",").filter(Boolean)) : null;
+  let before = last?.user_id !== meId ? last?.user_id ?? null : null;
   for (const m of [...messages].sort((a, b) => Number(a.ts) - Number(b.ts))) {
     if (isBotMessage(m, botUser) || !m.user) continue;
     const fresh = !w.since_ts || Number(m.ts) > Number(w.since_ts);
     if (m.user === meId) {
-      const addressed = mentionedUsers(m.text ?? "");
-      addressed.delete(meId);
-      if (prev && prev !== meId) addressed.add(prev);
-      if (fresh) out.push({ kind: "mine", ts: m.ts, user: m.user, text: m.text ?? "", addressed: [...addressed], beforeClaim: false });
-    } else if (fresh && m.ts !== w.thread_ts) {
+      turn ??= new Set(m.ts === w.thread_ts ? [ANYONE] : before ? [before] : []);
+      for (const u of mentionedUsers(m.text ?? "")) if (u !== meId) turn.add(u);
+      if (fresh) out.push({ kind: "mine", ts: m.ts, user: m.user, text: m.text ?? "", addressed: [...turn], beforeClaim: false });
+      continue;
+    }
+    turn = null;
+    before = m.user;
+    if (fresh && m.ts !== w.thread_ts) {
       const kind = w.channel.startsWith("D") ? "dm" : (m.text ?? "").includes(`<@${meId}>`) ? "mention" : "reply";
       out.push({ kind, ts: m.ts, user: m.user, text: m.text ?? "", addressed: [], beforeClaim: Number(m.ts) * 1000 <= w.created_at });
     }
-    prev = m.user;
   }
   return out;
 }
@@ -324,9 +332,9 @@ export async function collectWatched(db: Database, threads: WaiterRow[]): Promis
     INSERT OR IGNORE INTO events
       (source, kind, dedupe_key, channel, channel_name, ts, thread_ts, user_id, user_name, text, received_at, delivered_at, delivered_to, addressed)
     VALUES ('slack', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-  // Who wrote the latest message kept from before this read: the one my first new message may answer.
-  const lastAuthorOf = db.prepare(`
-    SELECT user_id FROM events WHERE channel = ? AND (thread_ts = ? OR ts = ?) AND user_id IS NOT NULL AND CAST(ts AS REAL) <= CAST(? AS REAL)
+  // The latest message kept from before this read: the one my first new message may answer, or my turn going on.
+  const lastKeptOf = db.prepare(`
+    SELECT user_id, addressed FROM events WHERE channel = ? AND (thread_ts = ? OR ts = ?) AND user_id IS NOT NULL AND CAST(ts AS REAL) <= CAST(? AS REAL)
     ORDER BY CAST(ts AS REAL) DESC LIMIT 1`);
   let added = 0;
   for (const w of threads) {
@@ -336,9 +344,9 @@ export async function collectWatched(db: Database, threads: WaiterRow[]): Promis
     if (w.since_ts) args.push("--oldest", w.since_ts);
     const data = await slackJson<{ messages?: SlackMessage[]; users?: Array<{ id: string; name?: string; real_name?: string }> }>(args);
     const nameOf = new Map((data.users ?? []).map((u) => [u.id, u.real_name || u.name || u.id]));
-    const lastAuthor = (lastAuthorOf.get(channel, threadTs, threadTs, w.since_ts ?? "0") as { user_id: string } | null)?.user_id ?? null;
+    const last = lastKeptOf.get(channel, threadTs, threadTs, w.since_ts ?? "0") as Pick<EventRow, "user_id" | "addressed"> | null;
     const botUser = await botUsersOf(db, botIdAuthors(data.messages ?? []));
-    const picked = pickThreadMessages(data.messages ?? [], me.userId, { channel, thread_ts: threadTs, since_ts: w.since_ts, created_at: w.created_at }, lastAuthor, botUser);
+    const picked = pickThreadMessages(data.messages ?? [], me.userId, { channel, thread_ts: threadTs, since_ts: w.since_ts, created_at: w.created_at }, last, botUser);
     const now = Date.now();
     db.transaction(() => {
       for (const p of picked) {

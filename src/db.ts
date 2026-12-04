@@ -32,9 +32,15 @@ export interface EventRow {
    * "before-claim" for a reply older than its thread's claim; "mine" for my own message (kind "mine").
    */
   delivered_to: string | null;
-  /** Kind "mine" only: the user ids my message is addressed to, comma-separated (slack.ts pickThreadMessages). */
+  /**
+   * Kind "mine" only: the user ids my message is addressed to, comma-separated, or ANYONE
+   * (slack.ts pickThreadMessages).
+   */
   addressed: string | null;
 }
+
+/** In `addressed`: my message opens the thread (alone or with the ones I sent right after it), so any reply answers me. */
+export const ANYONE = "*";
 
 /**
  * A Claude desktop session waiting on `sidekick wait` (desk.ts): the inbox, or one thread it claimed.

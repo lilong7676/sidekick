@@ -9,9 +9,10 @@
 //                     turns each conversation into a "new session" card.
 //   --thread <link>   claims that thread: its DMs, its @me and the replies to me go to this session,
 //                     never to the inbox or a task (in either handler). A reply is to me when it comes
-//                     from someone my latest message before it addressed: a person it @s, or the author
-//                     of the message it answers; when that message is the thread's first (I started the
-//                     thread), anyone's reply is. With --all-replies, every reply in it. The daemon reads
+//                     from someone my latest turn before it addressed (my messages in a row are one
+//                     turn): a person one of them @s, or the author of the message the turn answers;
+//                     when the turn opens the thread (I started it), anyone's reply is. With
+//                     --all-replies, every reply in it. The daemon reads
 //                     every claimed thread (slack.ts collectWatched) to see those replies. Repeat it to
 //                     claim several threads in one wait: one process per session, not per thread.
 //
@@ -20,7 +21,7 @@
 // task stopped) gives its claims up at once.
 
 import type { Database } from "bun:sqlite";
-import type { EventRow, WaiterRow } from "./db.ts";
+import { ANYONE, type EventRow, type WaiterRow } from "./db.ts";
 
 export const INBOX = "inbox";
 /** A thread stays its session's this long after the last heartbeat. */
@@ -104,18 +105,18 @@ export function watchedThreads(db: Database, now = Date.now()): WaiterRow[] {
 }
 
 /**
- * Whether a reply in a claimed thread is to me, going by my latest message before it (kind "mine",
- * slack.ts pickThreadMessages): it is the thread's first message (I started the thread, so any reply
- * answers me), or it addressed the reply's author (I asked someone; they answer without an @).
+ * Whether a reply in a claimed thread is to me, going by whom my latest message before it addressed
+ * (kind "mine", slack.ts pickThreadMessages): the reply's author (I asked someone; they answer without
+ * an @), or ANYONE (I started the thread).
  */
 export function isReplyToMe(db: Database, ev: Pick<EventRow, "channel" | "thread_ts" | "ts" | "user_id">): boolean {
   if (!ev.channel || !ev.thread_ts || !ev.ts || !ev.user_id) return false;
   const mine = db.prepare(`
-    SELECT addressed, ts = thread_ts AS root FROM events
+    SELECT addressed FROM events
     WHERE kind = 'mine' AND channel = ? AND thread_ts = ? AND CAST(ts AS REAL) < CAST(? AS REAL)
-    ORDER BY CAST(ts AS REAL) DESC LIMIT 1`).get(ev.channel, ev.thread_ts, ev.ts) as { addressed: string | null; root: number } | null;
-  if (!mine) return false;
-  return Boolean(mine.root) || Boolean(mine.addressed?.split(",").includes(ev.user_id));
+    ORDER BY CAST(ts AS REAL) DESC LIMIT 1`).get(ev.channel, ev.thread_ts, ev.ts) as { addressed: string | null } | null;
+  const to = mine?.addressed?.split(",") ?? [];
+  return to.includes(ANYONE) || to.includes(ev.user_id);
 }
 
 export function inboxWaiting(db: Database, now = Date.now()): boolean {

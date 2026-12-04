@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { getTask, openDb, type EventRow } from "../src/db.ts";
+import { ANYONE, getTask, openDb, type EventRow } from "../src/db.ts";
 import {
   beat, claim, CLAIM_TTL_MS, claimOf, DESK_QUIET_MS, INBOX, INBOX_ALIVE_MS, INBOX_GONE_MS, INBOX_STALE_MS, inboxHeld, poll, release, strandedInbox, take, threadKey, watchedThreads,
 } from "../src/desk.ts";
@@ -116,7 +116,7 @@ describe("a thread claimed by a desktop session", () => {
     const now = Date.now();
     const key = threadKey("C1", "100.000001");
     claim(db, { key, channel: "C1", threadTs: "100.000001", pid: 1 }, now);
-    mine(db, "100.000001", ""); // my question opens the thread and @s nobody
+    mine(db, "100.000001", ANYONE); // my question opens the thread and @s nobody
     const answer = event(db, now, { kind: "reply", thread_ts: "100.000001", user_id: "U2", text: "known issue, rebooting fixes it" });
     expect(take(db, key, { now }).map((e) => e.id)).toEqual([answer]);
   });
@@ -126,7 +126,7 @@ describe("a thread claimed by a desktop session", () => {
     const now = Date.now();
     const key = threadKey("C1", "100.000001");
     claim(db, { key, channel: "C1", threadTs: "100.000001", pid: 1 }, now);
-    mine(db, "100.000001", "");
+    mine(db, "100.000001", ANYONE);
     mine(db, String(now / 1000 - 600), "U1"); // I answered U1
     const chat = event(db, now, { kind: "reply", thread_ts: "100.000001", user_id: "U2", text: "same here", ageSec: 300 });
     const answer = event(db, now, { kind: "reply", thread_ts: "100.000001", user_id: "U1", text: "try again now", ageSec: 120 });
@@ -190,9 +190,35 @@ describe("picking what to keep from a claimed thread", () => {
     expect(got.map((m) => m.kind)).toEqual(["reply", "mine", "reply"]);
   });
 
-  test("my own first message of the thread is kept as mine, with the thread's ts", () => {
+  test("my own first message of the thread is kept as mine, with the thread's ts, open to anyone", () => {
     const got = pickThreadMessages([msg("100.000000", "UME", "anyone seen this?"), msg("500.000000", "U1", "yes")], "UME", { ...w, since_ts: "50.000000" }, null);
-    expect(got.map((m) => [m.kind, m.ts])).toEqual([["mine", w.thread_ts], ["reply", "500.000000"]]);
+    expect(got.map((m) => [m.kind, m.ts, m.addressed])).toEqual([["mine", w.thread_ts, [ANYONE]], ["reply", "500.000000", []]]);
+  });
+
+  test("my messages in a row are one turn: the later ones keep whom the turn answers and @s", () => {
+    const got = pickThreadMessages([
+      msg("100.000000", "U9", "root"),
+      msg("200.000000", "U2", "what is slow?"),
+      msg("300.000000", "UME", "<@U3> fyi"),
+      msg("310.000000", "UME", "screenshot"),
+      msg("400.000000", "U2", "which folder?"),
+      msg("500.000000", "UME", "this one"),
+    ], "UME", w, null);
+    expect(got.filter((m) => m.kind === "mine").map((m) => [m.ts, m.addressed.sort()])).toEqual([
+      ["300.000000", ["U2", "U3"]],
+      ["310.000000", ["U2", "U3"]],
+      ["500.000000", ["U2"]],
+    ]);
+  });
+
+  test("the messages I add right after opening the thread keep it open to anyone", () => {
+    const got = pickThreadMessages([
+      msg("100.000000", "UME", "anyone seen this?"),
+      msg("110.000000", "UME", "logs attached"),
+      msg("200.000000", "U1", "yes"),
+      msg("300.000000", "UME", "thanks"),
+    ], "UME", { ...w, since_ts: "50.000000" }, null);
+    expect(got.filter((m) => m.kind === "mine").map((m) => m.addressed)).toEqual([[ANYONE], [ANYONE], ["U1"]]);
   });
 
   test("the thread's first message is no reply, bots are left out, an @ to me is a mention", () => {
@@ -212,8 +238,13 @@ describe("picking what to keep from a claimed thread", () => {
   test("replies from before the claim are kept as context only, and the last author carries over a read", () => {
     const got = pickThreadMessages([msg("250.000000", "U2", "old"), msg("400.000000", "UME", "ok")], "UME", w, null);
     expect(got[0].beforeClaim).toBe(true);
-    const next = pickThreadMessages([msg("600.000000", "UME", "and this?")], "UME", { ...w, since_ts: "500.000000" }, "U4");
+    const next = pickThreadMessages([msg("600.000000", "UME", "and this?")], "UME", { ...w, since_ts: "500.000000" }, { user_id: "U4", addressed: null });
     expect(next[0].addressed).toEqual(["U4"]);
+  });
+
+  test("a turn of mine that began before this read carries on", () => {
+    const next = pickThreadMessages([msg("600.000000", "UME", "one more thing")], "UME", { ...w, since_ts: "500.000000" }, { user_id: "UME", addressed: "U4,U5" });
+    expect(next[0].addressed).toEqual(["U4", "U5"]);
   });
 });
 
