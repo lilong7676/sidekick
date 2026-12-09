@@ -31,7 +31,7 @@ src/
   cli.ts            命令行入口（daemon / tick / add / approvals / approve / guard / mcp …）
   daemon.ts         主循环：采集 → 建任务 → 审批执行 → 处理 → 通知
   slack.ts          Slack 源、上下文、daemon 才能用的写操作
-  listener.ts       常驻 slackcli listen，私信 / @我 一到就立刻采集
+  listener.ts       常驻 slackcli listen，私信 / @我 一到就直接入库，被认领的 thread 一有回复就读
   realtime.ts       实时模式开没开、socket 健不健康，不稳定时回退到轮询
   doctor.ts         诊断：CLI、daemon 自动诊断、面板「运行诊断」共用
   persona.ts        分身：读写（防覆盖）、拼进每次运行的系统提示
@@ -63,7 +63,7 @@ docs/images/        README 截图，用假数据拍的，不能出现公司信�
 ```
 
 - **slackcli 只用锁定的那一份**：依赖写在 `package.json` 里，锁到具体 commit。要升级，就改 commit 后重新 `bun install`，再跑 `bun src/cli.ts doctor` 确认 `listen` 还在。不要依赖机器上全局装的 slackcli。
-- **调用 slackcli 和其他命令一律用异步进程**（`slack.ts` 的 `slack()`、`util.ts` 的 `runProcess()`）。不要用 `execFileSync`：一次采集约 18 秒，同步调用会把整个 daemon 卡住。
+- **调用 slackcli 和其他命令一律用异步进程**（`slack.ts` 的 `slack()`、`util.ts` 的 `runProcess()`）。不要用 `execFileSync`：一次 Slack 调用可能要几秒，Slack 慢时要等到 90 秒超时，同步调用会把整个 daemon 卡住。
 - **新的故障点要配一条诊断**：加了依赖（命令、权限、登录、外部服务）就在 `doctor.ts` 里加一项检查，写清修法，能用命令修的给出命令。同事装好后靠它自助排查。
 
 - **daemon 只由 Sidekick.app 托管**：app 启动时写 `~/Library/LaunchAgents/local.sidekick.daemon.plist`（指向 app 里的 daemon）并用 `launchctl bootstrap` 加载；升级后 `launchctl kickstart -k` 就换上新二进制。改完代码用 `cd app && make install && make run` 验证。**不要改回 SMAppService**：它把 daemon 钉在后台项目管理记下的代码要求上，ad-hoc 签名时就是二进制哈希，升级后 launchd 拒绝新二进制，重新注册也不一定救得回来（plan.md Phase 4）。判断「升级了」靠比较 daemon 二进制的修改时间（daemon 启动时写进 `runtime.json` 的 `binaryMtime`），不比先后：Release 包里的时间是 CI 构建的时间，可能早于本机 daemon 的启动。app 自己的日志在 `~/Library/Logs/sidekick/app.log`。

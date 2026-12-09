@@ -17,8 +17,8 @@ import { checkForUpdate, type UpdateInfo } from "./update.ts";
 import type { RunHandle } from "./runner.ts";
 import { setLang, t } from "./i18n.ts";
 import { effectiveMode, loadSettings, timetableSwitch, uiLang } from "./settings.ts";
-import { cachedMe, collectSlack, collectWatched, dmSelf } from "./slack.ts";
-import { claimOf, inboxHeld, strandedInbox, WATCH_POLL_MS, WATCH_SAFETY_MS, watchedThreads } from "./desk.ts";
+import { cachedMe, collectSlack, collectWatched, dmSelf, keepSocketMessage } from "./slack.ts";
+import { claimOf, type DeskStatus, inboxBacklog, inboxHeld, strandedInbox, WATCH_POLL_MS, WATCH_SAFETY_MS, watchedThreads } from "./desk.ts";
 import { inboxSkip, intakeSlack } from "./intake.ts";
 import { startTaskRun } from "./handle.ts";
 import { log, setLogDir } from "./util.ts";
@@ -107,7 +107,8 @@ export async function runDaemon(profiles: Profile[], opts: DaemonOptions = {}): 
     wake = () => { clearTimeout(t); resolve(); };
   });
 
-  // Real-time Slack (opt-in): a DM or @me on the socket means "collect now" instead of on the next poll.
+  // Real-time Slack (opt-in): a DM or @me on the socket is kept the moment it arrives (keepSocketMessage);
+  // a reconnect means "catch up now" (collectSlack) instead of on the next poll.
   let collectRequested = false;
   // I posted where a reply card waits: maybe I sent its draft from Slack. Look a moment later, once
   // Slack has taken the draft off its list.
@@ -124,18 +125,36 @@ export async function runDaemon(profiles: Profile[], opts: DaemonOptions = {}): 
   // been gone INBOX_LOST_MS, so an inbox that only restarts its wait is not reported. null: not held since.
   let inboxLastHeld: number | null = null;
   const INBOX_LOST_MS = 30_000;
+  // handler desktop: whether the inbox is there, for the panel and the menu bar to show until it is back.
+  const deskStatus = (): DeskStatus | null => {
+    if (!slackOn(first.profile) || loadSettings().handler !== "desktop") return null;
+    const held = inboxHeld(first.db) || (inboxLastHeld !== null && Date.now() - inboxLastHeld < INBOX_LOST_MS);
+    return { inbox: held ? "held" : "gone", waiting: inboxBacklog(first.db, inboxSkip()) };
+  };
   const realtime = new Realtime({
     me: () => cachedMe(first.db)?.userId ?? "",
-    onCollect: (reason) => {
-      log(`listener: collect now (${reason})`);
-      collectRequested = true;
-      if (reason === "reconnected") watchRequested = true;
-      wake?.();
+    onMessage: (line) => {
+      // A reply in a thread a desktop session claimed: read that thread now.
+      if (line.channel_id && line.thread_ts) {
+        const claim = claimOf(first.db, { channel: line.channel_id, ts: line.thread_ts, thread_ts: line.thread_ts });
+        if (claim) {
+          dueThreads.add(claim.key);
+          wake?.();
+        }
+      }
+      if (!line.is_dm && !line.mentions_me) return;
+      // A failure here is caught up by the next collect's search.
+      keepSocketMessage(first.db, line).then((added) => {
+        if (!added) return;
+        log(`slack: ${added} new event(s) from the socket`);
+        wake?.();
+      }).catch((e) => log(`slack: keeping a socket message failed: ${String((e as Error).message ?? e).slice(0, 300)}`));
     },
-    watched: (channel, threadTs) => {
-      const claim = claimOf(first.db, { channel, ts: threadTs, thread_ts: threadTs });
-      if (claim) dueThreads.add(claim.key);
-      return Boolean(claim);
+    onReconnect: () => {
+      log("listener: reconnected, catching up");
+      collectRequested = true;
+      watchRequested = true;
+      wake?.();
     },
     onMine: (channel) => {
       const waiting = first.db.prepare("SELECT 1 FROM approvals WHERE status = 'pending' AND kind = 'outbound' AND json_extract(payload, '$.channel') = ? LIMIT 1").get(channel);
@@ -192,6 +211,7 @@ export async function runDaemon(profiles: Profile[], opts: DaemonOptions = {}): 
     db: first.db,
     onClientSeen: () => { lastClient = Date.now(); },
     slack: slackStatus,
+    desk: deskStatus,
     update: () => update,
     doctor,
     onSettingsChanged: () => { setLang(uiLang()); applyRealtime(); wake?.(); },
@@ -270,7 +290,7 @@ export async function runDaemon(profiles: Profile[], opts: DaemonOptions = {}): 
           s.lastAttempt = at;
           s.collectingSince = at;
           try {
-            const added = await collectSlack(profile, db);
+            const added = await collectSlack(db);
             s.lastCollect = { at, ms: Date.now() - at, added };
             if (added) log(`slack: ${added} new event(s)`);
           } catch (e) {

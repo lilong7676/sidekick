@@ -20,6 +20,15 @@ struct DaemonState: Decodable {
     let lang: String?
     /** Reply drafts I deleted in Slack lately (queries.ts recentlyDeletedDrafts): offer to carry on in Claude. */
     let draftsDeleted: [DeletedDraft]?
+    /** The Slack inbox session of the Claude desktop app (desk.ts DeskStatus); null unless handler is desktop. */
+    let desk: DeskStatus?
+}
+
+struct DeskStatus: Decodable {
+    /** "held" or "gone". */
+    let inbox: String
+    /** Inbox messages no session has taken yet. */
+    let waiting: Int
 }
 
 struct DeletedDraft: Decodable {

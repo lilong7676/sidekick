@@ -1,54 +1,49 @@
-// Real-time Slack: keep `slackcli listen` running and turn its events into "collect now".
+// Real-time Slack: keep `slackcli listen` running and hand the daemon what it hears.
 //
-// The socket only says something happened; what to pick up is still decided by collectSlack
-// (unread DMs and @me), so there is one code path for what becomes a task. Polling stays as the
-// fallback for when the socket is down. Whether to run the socket at all is realtime.ts's call.
+// A message line carries the message itself (channel, ts, thread, author, text), so the daemon keeps a
+// DM to me or an @me straight from it (slack.ts keepSocketMessage), read in Slack or not, and reads a
+// claimed thread the moment it gets a reply (desk.ts). After a drop, the daemon catches up with a
+// search (slack.ts collectSlack). Whether to run the socket at all is realtime.ts's call.
 
 import { cleanEnv, log, SLACKCLI } from "./util.ts";
 
+/** One line of `slackcli listen` output (its --help lists them all); only what sidekick reads. */
 export interface ListenLine {
   type: string;
   channel_id?: string;
+  ts?: string;
+  thread_ts?: string;
   user?: string;
   bot_id?: string;
+  subtype?: string;
+  text?: string;
   is_dm?: boolean;
   mentions_me?: boolean;
   changed?: boolean;
   error?: string;
   user_id?: string;
-  thread_ts?: string;
 }
 
 /**
- * Whether a socket line should trigger a collect: someone else's new message that is a DM to
- * me, @-mentions me, or lands in a thread a desktop session watches (desk.ts), or a fresh
- * connection after a drop (catch up on what was missed).
+ * What a socket line means for the daemon: someone else's new message ("message": slack.ts picks the
+ * DMs to me and @me, desk.ts the replies in claimed threads), my own new message ("mine": maybe a reply
+ * sidekick drafted, sent from Slack, approvals.ts reconcileDrafts), or a fresh connection after a drop
+ * ("reconnected": catch up on what was missed). Edits, reactions and read markers mean nothing.
  */
-export function shouldCollect(
-  line: ListenLine,
-  me: string,
-  state: { droppedSinceHello: boolean },
-  watched: (channel: string, threadTs: string) => boolean = () => false,
-): boolean {
+export function heard(line: ListenLine, me: string, state: { droppedSinceHello: boolean }): "message" | "mine" | "reconnected" | null {
   if (line.type === "disconnected") {
     state.droppedSinceHello = true;
-    return false;
+    return null;
   }
   if (line.type === "hello") {
     const catchUp = state.droppedSinceHello;
     state.droppedSinceHello = false;
-    return catchUp;
+    return catchUp ? "reconnected" : null;
   }
-  // A bot_id with a user may be a person sending through an assistant app: collectSlack decides (isBotMessage).
-  if (line.type !== "message" || line.changed) return false;
-  if (!line.user || line.user === me) return false;
-  if (line.channel_id && line.thread_ts && watched(line.channel_id, line.thread_ts)) return true;
-  return Boolean(line.is_dm || line.mentions_me);
-}
-
-/** My own new message: maybe a reply sidekick drafted, sent from Slack (approvals.ts reconcileDrafts). */
-export function isMyMessage(line: ListenLine, me: string): boolean {
-  return line.type === "message" && !line.changed && Boolean(me) && line.user === me && Boolean(line.channel_id);
+  if (line.type !== "message" || line.changed || !line.channel_id || !line.ts || !line.user) return null;
+  if (line.user === me) return me ? "mine" : null;
+  // A bot_id with a user may be a person sending through an assistant app: slack.ts decides (isBotMessage).
+  return "message";
 }
 
 /** What the connection did, for realtime.ts to judge its health. */
@@ -62,30 +57,20 @@ export interface Listener { stop: () => void }
 
 export interface ListenerOptions {
   me: () => string;
-  /** Fires (debounced) when a line calls for a collect. */
-  onCollect: (reason: string) => void;
-  /** Fires on each message I post, with its channel. */
+  /** Someone else's new message. */
+  onMessage: (line: ListenLine) => void;
+  /** Connected again after a drop. */
+  onReconnect: () => void;
+  /** Each message I post, with its channel. */
   onMine?: (channel: string) => void;
-  /** Whether a desktop session watches this thread for every reply (desk.ts). */
-  watched?: (channel: string, threadTs: string) => boolean;
   onStatus: (status: ListenerStatus) => void;
-  debounceMs?: number;
 }
 
 /** Spawn `slackcli listen` and keep it running until stopped (listen reconnects by itself). */
 export function startListener(opts: ListenerOptions): Listener {
   let stopped = false;
   let proc: ReturnType<typeof Bun.spawn> | null = null;
-  let timer: ReturnType<typeof setTimeout> | null = null;
   const state = { droppedSinceHello: false };
-
-  const trigger = (reason: string) => {
-    if (timer) return; // one collect per burst
-    timer = setTimeout(() => {
-      timer = null;
-      opts.onCollect(reason);
-    }, opts.debounceMs ?? 2_000);
-  };
 
   const run = async () => {
     while (!stopped) {
@@ -119,8 +104,10 @@ export function startListener(opts: ListenerOptions): Listener {
             log(`listener: disconnected: ${String(line.error ?? "").slice(0, 200)}`);
             opts.onStatus({ type: "disconnected", error: String(line.error ?? "") });
           }
-          if (shouldCollect(line, opts.me(), state, opts.watched)) trigger(line.type === "hello" ? "reconnected" : "new message");
-          if (isMyMessage(line, opts.me())) opts.onMine?.(line.channel_id!);
+          const what = heard(line, opts.me(), state);
+          if (what === "message") opts.onMessage(line);
+          if (what === "mine") opts.onMine?.(line.channel_id!);
+          if (what === "reconnected") opts.onReconnect();
         }
       }
       const code = await proc.exited;
@@ -137,7 +124,6 @@ export function startListener(opts: ListenerOptions): Listener {
   return {
     stop: () => {
       stopped = true;
-      if (timer) clearTimeout(timer);
       proc?.kill("SIGTERM");
     },
   };

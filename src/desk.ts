@@ -207,6 +207,14 @@ export function poll(db: Database, keys: string[], pid: number, o: TakeOptions =
   return { events: keys.flatMap((key) => take(db, key, { ...o, now })), lost };
 }
 
+/** The Slack inbox as the panel and the menu bar show it (handler desktop only): there, or gone, and what waits for it. */
+export interface DeskStatus { inbox: "held" | "gone"; waiting: number }
+
+/** Inbox messages no session has taken yet, those a rule leaves out not counted. */
+export function inboxBacklog(db: Database, skip: (ev: EventRow) => boolean, now = Date.now()): number {
+  return pending(db, INBOX, now).filter((ev) => !skip(ev)).length;
+}
+
 /** Inbox messages left waiting with no inbox session to take them, for the daemon to tell me. */
 export function strandedInbox(db: Database, skip: (ev: EventRow) => boolean, now = Date.now()): number {
   if (inboxWaiting(db, now)) return 0;

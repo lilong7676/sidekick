@@ -71,7 +71,8 @@ function harness() {
   const fallbacks: string[] = [];
   const rt = new Realtime({
     me: () => "UME",
-    onCollect: () => {},
+    onMessage: () => {},
+    onReconnect: () => {},
     onFallback: (r) => fallbacks.push(r),
     start: (o) => {
       started.push(o);

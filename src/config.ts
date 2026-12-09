@@ -24,7 +24,6 @@ const ProfileSchema = z.object({
   slack: z.object({
     enabled: z.boolean().default(true),
     pollMinutes: z.number().positive().default(5),
-    maxConversations: z.number().int().positive().default(10),
     contextMessages: z.number().int().positive().default(50),
   }),
   /** The agent that handles each Slack task (one session per task). */

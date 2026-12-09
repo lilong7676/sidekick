@@ -5,7 +5,7 @@
 // socket misbehaves the daemon drops back to polling only and tries the socket again later.
 
 import { t } from "./i18n.ts";
-import { startListener, type Listener, type ListenerOptions, type ListenerStatus } from "./listener.ts";
+import { startListener, type ListenLine, type Listener, type ListenerOptions, type ListenerStatus } from "./listener.ts";
 import { clip, log } from "./util.ts";
 
 export const POLICY = {
@@ -33,7 +33,7 @@ export interface SlackStatus {
   enabled: boolean;
   realtime: RealtimeView;
   pollMinutes: number;
-  /** A collect is running since then (one takes ~18 s of Slack time). */
+  /** A catch-up collect (two Slack searches) is running since then. */
   collectingSince: number | null;
   /** The last finished collect. */
   lastCollect: { at: number; ms: number; added: number; error?: string } | null;
@@ -100,11 +100,12 @@ export function fallbackReason(h: Health, now: number, p: Policy = POLICY): stri
 
 export interface RealtimeOptions {
   me: () => string;
-  onCollect: (reason: string) => void;
+  /** Someone else's new message (listener.ts heard). */
+  onMessage: (line: ListenLine) => void;
+  /** Connected again after a drop: catch up. */
+  onReconnect: () => void;
   /** I posted a message (in this channel). */
   onMine?: (channel: string) => void;
-  /** Whether a desktop session watches this thread for every reply (desk.ts). */
-  watched?: (channel: string, threadTs: string) => boolean;
   /** The socket was given up on. Once per episode, not on every failed retry. */
   onFallback: (reason: string) => void;
   /** For tests. */
@@ -163,9 +164,9 @@ export class Realtime {
     this.current = { state: "connecting", since: now };
     const listener = (this.o.start ?? startListener)({
       me: this.o.me,
-      onCollect: this.o.onCollect,
+      onMessage: this.o.onMessage,
+      onReconnect: this.o.onReconnect,
       onMine: this.o.onMine,
-      watched: this.o.watched,
       onStatus: (s) => {
         if (this.listener === listener) this.onStatus(s); // ignore a stopped listener's last words
       },

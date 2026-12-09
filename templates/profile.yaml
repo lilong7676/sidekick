@@ -4,7 +4,6 @@
 slack:
   enabled: true
   pollMinutes: 5
-  maxConversations: 10
   contextMessages: 50
 
 # 每条私信、@ 你的消息，交给它处理：一个任务一个会话

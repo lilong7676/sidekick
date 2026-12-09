@@ -4,10 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ANYONE, getTask, openDb, type EventRow } from "../src/db.ts";
 import {
-  beat, claim, CLAIM_TTL_MS, claimOf, DESK_QUIET_MS, INBOX, INBOX_ALIVE_MS, INBOX_GONE_MS, INBOX_STALE_MS, inboxHeld, poll, release, strandedInbox, take, threadKey, watchedThreads,
+  beat, claim, CLAIM_TTL_MS, claimOf, DESK_QUIET_MS, INBOX, INBOX_ALIVE_MS, INBOX_GONE_MS, INBOX_STALE_MS, inboxBacklog, inboxHeld, poll, release, strandedInbox, take, threadKey, watchedThreads,
 } from "../src/desk.ts";
 import { intakeSlack, isClosing } from "../src/intake.ts";
-import { shouldCollect } from "../src/listener.ts";
+import { heard } from "../src/listener.ts";
 import { pickThreadMessages } from "../src/slack.ts";
 
 const freshDb = () => openDb(mkdtempSync(join(tmpdir(), "sidekick-desk-")));
@@ -310,12 +310,29 @@ describe("the desktop inbox", () => {
 });
 
 describe("the Slack socket and watched threads", () => {
-  test("someone else's reply in a watched thread means collect now", () => {
+  test("someone else's reply reaches the daemon, which reads its thread when a session claimed it", () => {
     const state = { droppedSinceHello: false };
-    const watched = (c: string, ts: string) => c === "C1" && ts === "100.000001";
-    const line = { type: "message", channel_id: "C1", thread_ts: "100.000001", user: "U1", is_dm: false, mentions_me: false };
-    expect(shouldCollect(line, "UME", state, watched)).toBe(true);
-    expect(shouldCollect({ ...line, thread_ts: "200.000001" }, "UME", state, watched)).toBe(false);
-    expect(shouldCollect({ ...line, user: "UME" }, "UME", state, watched)).toBe(false);
+    const line = { type: "message", channel_id: "C1", ts: "100.000002", thread_ts: "100.000001", user: "U1", is_dm: false, mentions_me: false };
+    expect(heard(line, "UME", state)).toBe("message");
+    expect(heard({ ...line, user: "UME" }, "UME", state)).toBe("mine");
+    const db = freshDb();
+    claim(db, { key: threadKey("C1", "100.000001"), channel: "C1", threadTs: "100.000001", pid: 1 });
+    const claimed = (threadTs: string) => claimOf(db, { channel: "C1", ts: threadTs, thread_ts: threadTs })?.key ?? null;
+    expect(claimed("100.000001")).toBe(threadKey("C1", "100.000001"));
+    expect(claimed("200.000001")).toBeNull();
+  });
+});
+
+describe("the inbox backlog the menu bar shows", () => {
+  test("what no session took yet; a rule's skip, a claimed thread and a delivered message do not count", () => {
+    const db = freshDb();
+    const now = Date.now();
+    event(db, now, { kind: "dm", channel: "D1" });
+    event(db, now, { kind: "dm", channel: "D2", user_id: "U9" });
+    event(db, now, { thread_ts: "100.000001" });
+    claim(db, { key: threadKey("C1", "100.000001"), channel: "C1", threadTs: "100.000001", pid: 1 }, now);
+    const taken = event(db, now, { kind: "mention", channel: "C2" });
+    db.prepare("UPDATE events SET delivered_at = ?, delivered_to = 'inbox' WHERE id = ?").run(now, taken);
+    expect(inboxBacklog(db, (ev) => ev.user_id === "U9", now)).toBe(1);
   });
 });
