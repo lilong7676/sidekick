@@ -114,8 +114,8 @@ async function main(): Promise<void> {
       return void (await runDaemon(profiles, { noSlack: has("no-slack") }));
 
     case "tick": {
-      const { profile, db } = ctx();
-      const added = await collectSlack(profile, db);
+      const { db } = ctx();
+      const added = await collectSlack(db);
       const created = intakeSlack(db);
       console.log(t(`采集：新增 ${added} 条`, `Collect: ${added} new`));
       console.log(t(`建任务：${created} 个，daemon 下一轮开始处理`, `Tasks created: ${created}; the daemon starts on them next round`));

@@ -188,6 +188,8 @@ export interface State {
   /** In full mode by timetable: when that window ends. */
   modeUntil?: number | null;
   slack?: SlackStatus | null;
+  /** The Slack inbox session of the Claude desktop app (handler desktop only; src/desk.ts DeskStatus). */
+  desk?: { inbox: "held" | "gone"; waiting: number } | null;
   doctor?: { at: number; fail: number; warn: number } | null;
   /** Present while the daemon has no workspace yet. */
   setup?: { reason: string; suggestedRoot: string };

@@ -12,6 +12,7 @@ import index from "../web/index.html";
 import { decide } from "./approvals.ts";
 import type { Profile } from "./config.ts";
 import type { RunRow } from "./db.ts";
+import type { DeskStatus } from "./desk.ts";
 import type { AutoDoctor, DoctorReport } from "./doctor.ts";
 import { MAX_PERSONA_CHARS, PERSONA_TEMPLATE, PersonaConflict, readPersona, refinePrompt, writePersona } from "./persona.ts";
 import type { SlackStatus } from "./realtime.ts";
@@ -67,6 +68,8 @@ export interface ServerDeps {
   onClientSeen?: () => void;
   /** Slack connection status: the real-time socket and polling (shown in the panel). */
   slack?: () => SlackStatus;
+  /** The Slack inbox of the Claude desktop app (handler desktop), or null: the menu bar warns while it is gone. */
+  desk?: () => DeskStatus | null;
   /** A newer Sidekick on GitHub Releases (update.ts), or null. */
   update?: () => UpdateInfo | null;
   doctor?: Pick<AutoDoctor, "report" | "runNow">;
@@ -240,7 +243,7 @@ const restartSoon = () => setTimeout(() => process.kill(process.pid, "SIGTERM"),
 
 export function startServer(deps: ServerDeps): Served {
   const { profile, db } = deps;
-  const live = () => ({ slack: deps.slack?.() ?? null, doctor: doctorSummary(deps.doctor?.report()), update: deps.update?.() ?? null, installCommand: INSTALL_COMMAND });
+  const live = () => ({ slack: deps.slack?.() ?? null, desk: deps.desk?.() ?? null, doctor: doctorSummary(deps.doctor?.report()), update: deps.update?.() ?? null, installCommand: INSTALL_COMMAND });
   return launch(deps, (authed) => ({
     "/": index,
     "/api/state": {

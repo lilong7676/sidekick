@@ -1,13 +1,12 @@
-// Slack: the event source (unread DMs and @me), conversation context, and the few write actions
-// the DAEMON may take. The agent never gets any of these: its slackcli write commands are denied
-// by policy (plan §7).
+// Slack: the event source (DMs to me and @me, read or not), conversation context, and the few write
+// actions the DAEMON may take. The agent never gets any of these: its slackcli write commands are
+// denied by policy (plan §7).
 //
-// Every call is an async child process. A collect takes ~18 s of Slack time (mostly
-// `conversations unread --messages`); a synchronous call would freeze the whole daemon for that
-// long: the API, the panel, the real-time listener and every run's bookkeeping.
+// Every call is an async child process. A Slack call can take seconds (a thread read, a search page,
+// up to the 90 s timeout when Slack is slow); a synchronous call would freeze the whole daemon for
+// that long: the API, the panel, the real-time listener and every run's bookkeeping.
 
 import type { Database } from "bun:sqlite";
-import type { Profile } from "./config.ts";
 import { ANYONE, type EventRow, getMeta, setMeta, type WaiterRow } from "./db.ts";
 import { cleanEnv, clip, log, runProcess, parseJsonLoose, SLACKCLI } from "./util.ts";
 
@@ -118,141 +117,132 @@ export async function channelName(
 }
 
 // ---- collect ---------------------------------------------------------------------------------------
+//
+// What becomes an event never depends on whether I have read it in Slack: with Slack open I read most
+// messages within seconds, and a collect that went by the unread state lost them (2026-12-07). Two ways
+// in, one rule (pickMessage): the real-time socket's own message lines, kept the moment they arrive
+// (keepSocketMessage), and a Slack search for what the socket missed (collectSlack), every poll and
+// after every reconnect. Both key an event `slack:<channel>:<ts>`, so whichever comes first keeps it.
 
 export interface SlackMessage { ts: string; thread_ts?: string; user?: string; text?: string; bot_id?: string; subtype?: string }
-export interface UnreadChannel {
-  id: string; name?: string; mention_count?: number; is_im?: boolean; is_mpim?: boolean; messages?: SlackMessage[];
-}
-export interface UnreadRich {
-  unread_channels?: UnreadChannel[];
-  users?: Array<{ id: string; name?: string; real_name?: string }>;
-  threads?: { items?: Array<{ channel_id: string; thread_ts: string; unread_replies?: SlackMessage[] }> };
-}
 export interface Picked { kind: "dm" | "mention"; key: string; channel: string; channelName: string | null; message: SlackMessage }
 
-const BOT_USERS = "slack.bot_users";
+/** Names and bot flags of Slack accounts, as far as the ledger knows them (usersOf). */
+export interface Users { bot: (id: string) => boolean | undefined; name: (id: string) => string | null }
+
+const USERS = "slack.users";
+const SLACKBOT = "USLACK";
+
+type UserCache = Record<string, { name: string | null; bot: boolean }>;
 
 /**
  * Whether a message comes from a bot. Its bot_id alone does not say: a person who sends through an
  * assistant app (Slack's Claude, an in-house assistant) posts as themselves with the app's bot_id, the
- * same as a bot's own reply looks (2026-11-27). So the author's account decides (users info is_bot,
- * botUsersOf). An author not looked up counts as a bot, as every bot_id did before.
+ * same as a bot's own reply looks (2026-11-27), and search results leave bot_id out altogether. So the
+ * author's account decides (users info is_bot, usersOf). An author not looked up is a bot when the
+ * message carries a bot_id. Slackbot posts as USLACK, which users info does not know.
  */
 export function isBotMessage(m: SlackMessage, botUser: (id: string) => boolean | undefined): boolean {
-  if (m.subtype === "bot_message" || !m.user) return true;
-  if (!m.bot_id) return false;
-  return botUser(m.user) !== false;
+  if (m.subtype === "bot_message" || !m.user || m.user === SLACKBOT) return true;
+  return botUser(m.user) ?? Boolean(m.bot_id);
 }
 
-/** The authors of messages that carry a bot_id: those whose account botUsersOf has to look up. */
+/** The authors of messages that carry a bot_id: those a thread read looks up (collectWatched). */
 export const botIdAuthors = (messages: SlackMessage[]) => messages.filter((m) => m.bot_id && m.user).map((m) => m.user!);
 
-/** Whether these authors are bot accounts, from the ledger's cache or Slack (once per author). */
-export async function botUsersOf(db: Database, ids: Iterable<string>): Promise<(id: string) => boolean | undefined> {
-  const cache = JSON.parse(getMeta(db, BOT_USERS) ?? "{}") as Record<string, boolean>;
-  let changed = false;
+/** Names and bot flags of these accounts, from the ledger's cache or Slack (once per account). */
+export async function usersOf(db: Database, ids: Iterable<string>): Promise<Users> {
+  const known = JSON.parse(getMeta(db, USERS) ?? "{}") as UserCache;
+  const found: UserCache = {};
   for (const id of new Set(ids)) {
-    if (id in cache) continue;
+    if (id in known || id === SLACKBOT) continue;
     try {
-      cache[id] = Boolean((await slackJson<{ is_bot?: boolean }>(["users", "info", id, "--json"]))?.is_bot);
-      changed = true;
+      const u = await slackJson<{ is_bot?: boolean; real_name?: string; name?: string }>(["users", "info", id]);
+      found[id] = { name: u?.real_name || u?.name || null, bot: Boolean(u?.is_bot) };
     } catch (e) {
-      log(`slack: could not tell whether ${id} is a bot: ${String((e as Error).message ?? e).slice(0, 200)}`);
+      log(`slack: could not look up ${id}: ${String((e as Error).message ?? e).slice(0, 200)}`);
     }
   }
-  if (changed) setMeta(db, BOT_USERS, JSON.stringify(cache));
-  return (id) => cache[id];
+  let cache = known;
+  if (Object.keys(found).length) {
+    // Re-read: a socket message and a collect may look people up at the same time.
+    cache = { ...(JSON.parse(getMeta(db, USERS) ?? "{}") as UserCache), ...found };
+    setMeta(db, USERS, JSON.stringify(cache));
+  }
+  return { bot: (id) => cache[id]?.bot, name: (id) => cache[id]?.name ?? null };
 }
 
 /**
- * Which unread messages are mine to handle. Only two kinds (decided 2026-11-13):
+ * Whether a message is mine to handle, and as what. Only two kinds (decided 2026-11-13):
  *   - a 1:1 DM to me (its threads included)
  *   - a message that @-mentions me personally, in a channel, a group DM or a thread
  * Everything else — other replies in threads I took part in, @here / @channel / group handles,
- * group-DM chatter — is ignored. Pure, so it is unit-tested. Channel names it cannot know from
- * the payload come back null for the caller to look up.
+ * group-DM chatter, my own messages, bots — is not. Pure, so it is unit-tested.
  */
-export function pickSlackMessages(
-  rich: UnreadRich,
-  meId: string,
-  channelName: (id: string) => string | null,
-  botUser: (id: string) => boolean | undefined = () => undefined,
-): Picked[] {
-  const nameOf = new Map((rich.users ?? []).map((u) => [u.id, u.real_name || u.name || u.id]));
-  const human = (m: SlackMessage) => !isBotMessage(m, botUser) && m.user !== meId;
-  const mentionsMe = (m: SlackMessage) => (m.text ?? "").includes(`<@${meId}>`);
-  const out: Picked[] = [];
-
-  for (const ch of rich.unread_channels ?? []) {
-    const messages = (ch.messages ?? []).filter(human);
-    if (ch.is_im) {
-      for (const m of messages) out.push({ kind: "dm", key: `slack:${ch.id}:${m.ts}`, channel: ch.id, channelName: nameOf.get(m.user ?? "") ?? ch.name ?? null, message: m });
-      continue;
-    }
-    for (const m of messages.filter(mentionsMe)) {
-      out.push({ kind: "mention", key: `slack:${ch.id}:${m.ts}`, channel: ch.id, channelName: ch.name ?? channelName(ch.id), message: m });
-    }
-  }
-
-  // Thread replies: only from 1:1 DMs, or replies that @ me. One event per reply that qualifies.
-  for (const t of rich.threads?.items ?? []) {
-    if (!t.channel_id || !t.thread_ts) continue;
-    const isDm = t.channel_id.startsWith("D");
-    for (const m of (t.unread_replies ?? []).filter(human)) {
-      if (!isDm && !mentionsMe(m)) continue;
-      out.push({
-        kind: isDm ? "dm" : "mention",
-        key: `slack:${t.channel_id}:${m.ts}`,
-        channel: t.channel_id,
-        channelName: isDm ? nameOf.get(m.user ?? "") ?? null : channelName(t.channel_id),
-        message: { ...m, thread_ts: t.thread_ts },
-      });
-    }
-  }
-  return out;
+export function pickMessage(channel: string, m: SlackMessage, meId: string, botUser: (id: string) => boolean | undefined): Picked["kind"] | null {
+  if (m.user === meId || isBotMessage(m, botUser)) return null;
+  if (channel.startsWith("D")) return "dm";
+  return (m.text ?? "").includes(`<@${meId}>`) ? "mention" : null;
 }
 
-/** Channel names already in the cache, without calling Slack (for pickSlackMessages). */
+/** A message line from the real-time socket (listener.ts ListenLine), as far as picking it goes. */
+export interface SocketMessage {
+  channel_id?: string; ts?: string; thread_ts?: string; user?: string; bot_id?: string; subtype?: string; text?: string; changed?: boolean;
+}
+
+/** The event a socket message line makes, if it is mine to handle (pickMessage). Pure. */
+export function pickFromSocket(line: SocketMessage, meId: string, users: Users, sinceSec: number): Picked | null {
+  const { channel_id: channel, ts } = line;
+  if (line.changed || !channel || !ts || Number(ts) < sinceSec) return null;
+  const m: SlackMessage = { ts, user: line.user, text: line.text, bot_id: line.bot_id, subtype: line.subtype };
+  if (line.thread_ts && line.thread_ts !== ts) m.thread_ts = line.thread_ts;
+  const kind = pickMessage(channel, m, meId, users.bot);
+  if (!kind) return null;
+  return { kind, key: `slack:${channel}:${ts}`, channel, channelName: kind === "dm" ? users.name(m.user!) : null, message: m };
+}
+
+/** One result of `slackcli search messages --json` (fields as collectSlack asks for them). */
+export interface SearchMatch { ts?: string; user?: string; text?: string; permalink?: string; channel?: { id?: string; name?: string } }
+
+/**
+ * The events search results make: those pickMessage keeps. A result says which thread a reply is in
+ * only through its permalink (?thread_ts=), and carries no bot_id (users.bot decides). Pure.
+ */
+export function pickFromSearch(matches: SearchMatch[], meId: string, users: Users, sinceSec: number): Picked[] {
+  const out = new Map<string, Picked>();
+  for (const r of matches) {
+    const channel = r.channel?.id;
+    if (!channel || !r.ts || Number(r.ts) < sinceSec) continue;
+    const key = `slack:${channel}:${r.ts}`;
+    if (out.has(key)) continue;
+    const m: SlackMessage = { ts: r.ts, user: r.user, text: r.text };
+    const threadTs = parsePermalink(r.permalink ?? "")?.threadTs;
+    if (threadTs) m.thread_ts = threadTs;
+    const kind = pickMessage(channel, m, meId, users.bot);
+    if (kind) out.set(key, { kind, key, channel, channelName: kind === "dm" ? users.name(m.user!) : r.channel?.name ?? null, message: m });
+  }
+  return [...out.values()];
+}
+
+/** Channel names already in the cache, without calling Slack. */
 function cachedChannelName(db: Database): (id: string) => string | null {
   const cache = JSON.parse(getMeta(db, CHANNEL_CACHE) ?? "{}") as ChannelCache;
   return (id) => cache[id]?.name ?? null;
 }
 
-/**
- * Pull unread Slack activity into `events` (task_id NULL until intake). Cheap call first, the expensive
- * one with message bodies only when there is something to read. Messages older than the first
- * collect are ignored, so installing the daemon never sweeps an old backlog.
- */
-export async function collectSlack(profile: Profile, db: Database): Promise<number> {
-  const cfg = profile.slack;
-  const me = await whoami(db);
+/** Messages from before the first collect are ignored, so installing the daemon never sweeps an old backlog. */
+function collectSince(db: Database): number {
   let since = getMeta(db, "slack.since");
   if (!since) {
     since = String(Date.now() / 1000);
     setMeta(db, "slack.since", since);
     log(`slack: first collect, ignoring messages before ${new Date(Number(since) * 1000).toISOString()}`);
   }
+  return Number(since);
+}
 
-  const cheap = await slackJson<{ unread_channels?: UnreadChannel[]; threads?: { has_unreads?: boolean } }>(
-    ["conversations", "unread", "--types", "dms,channels,groups"],
-  );
-  const channels = cheap.unread_channels ?? [];
-  const wanted = channels.filter((c) => c.is_im || (c.mention_count ?? 0) > 0);
-  if (wanted.length === 0 && !cheap.threads?.has_unreads) return 0;
-
-  const rich = await slackJson<UnreadRich>(["conversations", "unread", "--types", "dms,channels,groups", "--messages",
-    "--max-conversations", String(cfg.maxConversations), "--limit", "20"]);
-  const nameOf = new Map((rich.users ?? []).map((u) => [u.id, u.real_name || u.name || u.id]));
-
-  const botUser = await botUsersOf(db, botIdAuthors([
-    ...(rich.unread_channels ?? []).flatMap((c) => c.messages ?? []),
-    ...(rich.threads?.items ?? []).flatMap((t) => t.unread_replies ?? []),
-  ]));
-  const picked = pickSlackMessages(rich, me.userId, cachedChannelName(db), botUser).filter((p) => Number(p.message.ts) >= Number(since));
-  for (const p of picked) {
-    if (p.kind === "mention" && !p.channelName) p.channelName = await channelName(db, p.channel);
-  }
-
+/** Keep picked messages as events (task_id NULL until intake, or until a desktop session takes them). */
+function keep(db: Database, picked: Picked[], users: Users): number {
   const insert = db.prepare(`
     INSERT OR IGNORE INTO events
       (source, kind, dedupe_key, channel, channel_name, ts, thread_ts, user_id, user_name, text, received_at)
@@ -260,10 +250,71 @@ export async function collectSlack(profile: Profile, db: Database): Promise<numb
   let added = 0;
   for (const p of picked) {
     const m = p.message;
-    const res = insert.run(p.kind, p.key, p.channel, p.channelName, m.ts, m.thread_ts ?? null, m.user ?? null,
-      m.user ? nameOf.get(m.user) ?? null : null, clip(m.text, MAX_TEXT), Date.now());
-    added += res.changes;
+    added += insert.run(p.kind, p.key, p.channel, p.channelName, m.ts, m.thread_ts ?? null, m.user ?? null,
+      m.user ? users.name(m.user) : null, clip(m.text, MAX_TEXT), Date.now()).changes;
   }
+  return added;
+}
+
+/** Fill in the channel names a mention came without (a socket line carries none). */
+async function nameChannels(db: Database, picked: Picked[]): Promise<void> {
+  for (const p of picked) {
+    if (p.kind === "mention" && !p.channelName) p.channelName = await channelName(db, p.channel);
+  }
+}
+
+/** A message line from the socket (listener.ts): kept as an event at once when it is mine to handle. */
+export async function keepSocketMessage(db: Database, line: SocketMessage): Promise<number> {
+  const me = await whoami(db);
+  const users = await usersOf(db, line.user && line.user !== me.userId ? [line.user] : []);
+  const p = pickFromSocket(line, me.userId, users, collectSince(db));
+  if (!p) return 0;
+  await nameChannels(db, [p]);
+  return keep(db, [p], users);
+}
+
+/** Search again this far back from where the last catch-up began: Slack indexes a message for search with a delay. */
+const SEARCH_OVERLAP_SEC = 10 * 60;
+const SEARCH_PAGE = 100;
+/** A catch-up after a long time asleep stops here and says so (1000 results per query). */
+const SEARCH_MAX_PAGES = 10;
+const SEARCH_CURSOR = "slack.search_cursor";
+
+/** What a Slack search finds after `sinceSec`: newest first, page by page until a page reaches sinceSec. */
+async function searchSince(query: string, sinceSec: number): Promise<SearchMatch[]> {
+  // after: takes a day in Slack's own time zone and leaves that day out: two days back covers any zone.
+  const day = new Date((sinceSec - 2 * 86_400) * 1000).toISOString().slice(0, 10);
+  const out: SearchMatch[] = [];
+  for (let page = 1; page <= SEARCH_MAX_PAGES; page++) {
+    const raw = await slack(["search", "messages", `${query} after:${day}`, "--sort", "timestamp", "--sort-dir", "desc",
+      "--limit", String(SEARCH_PAGE), "--page", String(page), "--json", "--fields", "ts,user,text,permalink,channel.id,channel.name"]);
+    if (!raw.trim()) return out; // no match prints nothing, even with --json
+    const r = parseJsonLoose<{ matches?: SearchMatch[]; pages?: number }>(raw);
+    const matches = r.matches ?? [];
+    out.push(...matches.filter((m) => Number(m.ts) > sinceSec));
+    if (!matches.length || Number(matches.at(-1)!.ts) <= sinceSec || page >= (r.pages ?? 1)) return out;
+  }
+  log(`slack: search "${query}" stopped after ${SEARCH_MAX_PAGES} pages`);
+  return out;
+}
+
+/**
+ * Catch up on DMs to me and @me from where the last catch-up began: two Slack searches (`to:me`, and
+ * my own user mention), read or unread alike. Runs every poll, also while the socket is up (it may
+ * miss a frame), and at once after the socket reconnects. The first catch-up looks back only
+ * SEARCH_OVERLAP_SEC, so turning it on never sweeps an old backlog into the inbox.
+ */
+export async function collectSlack(db: Database): Promise<number> {
+  const me = await whoami(db);
+  const since = collectSince(db);
+  const started = Date.now() / 1000;
+  const from = Math.max(since, Number(getMeta(db, SEARCH_CURSOR) ?? started) - SEARCH_OVERLAP_SEC);
+  const matches = [...await searchSince("to:me", from), ...await searchSince(`<@${me.userId}>`, from)];
+  const users = await usersOf(db, matches.flatMap((m) => (m.user && m.user !== me.userId ? [m.user] : [])));
+  const picked = pickFromSearch(matches, me.userId, users, since);
+  await nameChannels(db, picked);
+  const added = keep(db, picked, users);
+  setMeta(db, SEARCH_CURSOR, String(started));
   return added;
 }
 
@@ -345,8 +396,8 @@ export async function collectWatched(db: Database, threads: WaiterRow[]): Promis
     const data = await slackJson<{ messages?: SlackMessage[]; users?: Array<{ id: string; name?: string; real_name?: string }> }>(args);
     const nameOf = new Map((data.users ?? []).map((u) => [u.id, u.real_name || u.name || u.id]));
     const last = lastKeptOf.get(channel, threadTs, threadTs, w.since_ts ?? "0") as Pick<EventRow, "user_id" | "addressed"> | null;
-    const botUser = await botUsersOf(db, botIdAuthors(data.messages ?? []));
-    const picked = pickThreadMessages(data.messages ?? [], me.userId, { channel, thread_ts: threadTs, since_ts: w.since_ts, created_at: w.created_at }, last, botUser);
+    const users = await usersOf(db, botIdAuthors(data.messages ?? []));
+    const picked = pickThreadMessages(data.messages ?? [], me.userId, { channel, thread_ts: threadTs, since_ts: w.since_ts, created_at: w.created_at }, last, users.bot);
     const now = Date.now();
     db.transaction(() => {
       for (const p of picked) {

@@ -6,7 +6,7 @@ import { AUTO_NOTE, DELETED_IN_SLACK, processDecisions, decide, reconcileDrafts,
 import { getTask, openDb, type EventRow } from "../src/db.ts";
 import { autoReplyAllowed, autoReplyRules, decidePermission, PENDING_MESSAGE, proposeSlackReply, replyOptions, replyTarget } from "../src/mcp.ts";
 import { API_STALL_MS, apiStall, claudeArgs, takeoverArgs, type LaunchSpec } from "../src/runner.ts";
-import { parsePermalink, pickSlackMessages, type UnreadRich } from "../src/slack.ts";
+import { collectSlack, parsePermalink, pickFromSearch, pickFromSocket, pickMessage, type SearchMatch, type Users } from "../src/slack.ts";
 import { ENGINE_DENY, manualTaskPrompt, needsConnectors, RETRY_LATER_MS, sessionFor, settle, systemPrompt, toolSetFor } from "../src/handle.ts";
 import { addManualTask, cancel, continueInClaude, mute, processNow, recentlyDeletedDrafts, slackPeople, taskDetail, unmute } from "../src/queries.ts";
 import { approvalLine } from "../src/notify.ts";
@@ -419,47 +419,147 @@ describe("launch args", () => {
 
 describe("which Slack messages are mine", () => {
   const ME = "UME";
-  const names = (id: string) => ({ C1: "proj-x" } as Record<string, string>)[id] ?? null;
-  const rich: UnreadRich = {
-    users: [{ id: "U1", real_name: "Ann" }],
-    unread_channels: [
-      { id: "D1", is_im: true, messages: [{ ts: "1.1", user: "U1", text: "在吗" }, { ts: "1.2", user: ME, text: "我自己说的" }] },
-      { id: "G1", is_mpim: true, messages: [{ ts: "2.1", user: "U1", text: "群聊闲聊" }, { ts: "2.2", user: "U1", text: `<@${ME}> 看下` }] },
-      { id: "C1", name: "proj-x", mention_count: 1, messages: [{ ts: "3.1", user: "U1", text: "无关" }, { ts: "3.2", user: "U1", text: `<@${ME}> 帮看` }, { ts: "3.3", user: "U1", text: "<!here> 通知" }] },
-      { id: "C2", name: "random", mention_count: 1, messages: [{ ts: "4.1", user: "U1", text: "@ 在 thread 里，主线没有" }] },
-      { id: "C3", name: "bots", mention_count: 1, messages: [{ ts: "5.1", bot_id: "B1", text: `<@${ME}> bot 提醒` }] },
-    ],
-    threads: { items: [
-      { channel_id: "C1", thread_ts: "6.0", unread_replies: [{ ts: "6.1", user: "U1", text: "thread 里的其他回复" }, { ts: "6.2", user: "U1", text: `<@${ME}> thread 里问你` }] },
-      { channel_id: "D1", thread_ts: "7.0", unread_replies: [{ ts: "7.1", user: "U1", text: "私信里的 thread 回复" }] },
-    ] },
+  const users: Users = {
+    bot: (id) => ({ U1: false, U2: false, UBOT: true } as Record<string, boolean>)[id],
+    name: (id) => ({ U1: "Ann", U2: "Bo", UBOT: "Jira" } as Record<string, string>)[id] ?? null,
   };
-  const picked = pickSlackMessages(rich, ME, names);
-  const keys = picked.map((p) => `${p.kind}:${p.message.ts}`);
 
-  test("DMs and personal @ only", async () => {
-    expect(keys.sort()).toEqual(["dm:1.1", "dm:7.1", "mention:2.2", "mention:3.2", "mention:6.2"].sort());
+  test("DMs to me and personal @ only; mine, bots, group chatter and @here are not", () => {
+    const kind = (channel: string, m: Partial<Parameters<typeof pickMessage>[1]>) => pickMessage(channel, { ts: "1.1", user: "U1", ...m }, ME, users.bot);
+    expect(kind("D1", { text: "在吗" })).toBe("dm");
+    expect(kind("D1", { user: ME, text: "我自己说的" })).toBeNull();
+    expect(kind("G1", { text: "群聊闲聊" })).toBeNull();
+    expect(kind("G1", { text: `<@${ME}> 看下` })).toBe("mention");
+    expect(kind("C1", { text: `<@${ME}> 帮看` })).toBe("mention");
+    expect(kind("C1", { text: "<!here> 通知" })).toBeNull();
+    expect(kind("C1", { text: "<@U2> 不是我" })).toBeNull();
+    expect(kind("C1", { user: undefined, bot_id: "B1", text: `<@${ME}> bot 提醒` })).toBeNull();
   });
 
-  test("thread replies keep their thread and channel name", async () => {
-    const t = picked.find((p) => p.message.ts === "6.2")!;
-    expect(t.message.thread_ts).toBe("6.0");
-    expect(t.channelName).toBe("proj-x");
+  test("a person sending through an assistant app is no bot; a bot account is, with or without a bot_id", () => {
+    const kind = (m: Partial<Parameters<typeof pickMessage>[1]>) => pickMessage("D2", { ts: "8.1", text: "x", ...m }, ME, users.bot);
+    expect(kind({ user: "U2", bot_id: "B9" })).toBe("dm");
+    expect(kind({ user: "UBOT", bot_id: "B8" })).toBeNull();
+    // search results carry no bot_id: the account decides
+    expect(kind({ user: "UBOT" })).toBeNull();
+    // an author not looked up counts as a bot only when the message says bot_id
+    expect(kind({ user: "U9", bot_id: "B7" })).toBeNull();
+    expect(kind({ user: "U9" })).toBe("dm");
+    // Slackbot: users info does not know its account
+    expect(kind({ user: "USLACK" })).toBeNull();
   });
 
-  test("no fallback to an unrelated message when the @ is not in view", async () => {
-    expect(keys.some((k) => k.endsWith(":4.1"))).toBe(false);
+  test("a socket line: kept as it is, read in Slack or not; its thread kept, edits and old messages left out", () => {
+    const line = { channel_id: "C1", ts: "600.000002", thread_ts: "600.000001", user: "U1", text: `<@${ME}> thread 里问你` };
+    const p = pickFromSocket(line, ME, users, 500)!;
+    expect(p).toMatchObject({ kind: "mention", key: "slack:C1:600.000002", channel: "C1", channelName: null });
+    expect(p.message.thread_ts).toBe("600.000001");
+    expect(pickFromSocket({ channel_id: "D1", ts: "600.1", user: "U1", text: "在吗" }, ME, users, 500)).toMatchObject({ kind: "dm", channelName: "Ann" });
+    // a thread's first message names itself as its thread: it is no reply
+    expect(pickFromSocket({ channel_id: "D1", ts: "600.1", thread_ts: "600.1", user: "U1", text: "在吗" }, ME, users, 500)!.message.thread_ts).toBeUndefined();
+    expect(pickFromSocket({ ...line, changed: true }, ME, users, 500)).toBeNull();
+    expect(pickFromSocket(line, ME, users, 700)).toBeNull();
   });
 
-  test("a person sending through an assistant app is no bot; a bot account is", async () => {
-    const viaAssistant: UnreadRich = { unread_channels: [
-      { id: "D2", is_im: true, messages: [{ ts: "8.1", user: "U2", bot_id: "B9", text: "帮忙 review 下这个 PR" }] },
-      { id: "D3", is_im: true, messages: [{ ts: "9.1", user: "UBOT", bot_id: "B8", text: "build failed" }] },
-    ] };
-    const botUser = (id: string) => ({ U2: false, UBOT: true } as Record<string, boolean>)[id];
-    expect(pickSlackMessages(viaAssistant, ME, names, botUser).map((p) => p.message.ts)).toEqual(["8.1"]);
-    // an author not looked up still counts as a bot
-    expect(pickSlackMessages(viaAssistant, ME, names)).toEqual([]);
+  test("search results: DMs and @ me, the thread from the permalink, the channel name from the result", () => {
+    const at = (ts: string, extra: Partial<SearchMatch> = {}): SearchMatch => ({ ts, user: "U1", text: `<@${ME}> 看下`, channel: { id: "C1", name: "proj-x" }, permalink: `https://w.slack.com/archives/C1/p${ts.replace(".", "")}`, ...extra });
+    const matches: SearchMatch[] = [
+      { ts: "1796600700.000001", user: "U1", text: "私信", channel: { id: "D1", name: "U1" }, permalink: "https://w.slack.com/archives/D1/p1796600700000001" },
+      at("1796600700.000002", { permalink: "https://w.slack.com/archives/C1/p1796600700000002?thread_ts=1796600600.000001&cid=C1" }),
+      at("1796600700.000002"), // the same message from the other query
+      { ts: "1796600700.000003", user: "UBOT", text: "build failed", channel: { id: "D3" } },
+      at("1796600700.000004", { text: "搜索的模糊匹配，没有 @ 我" }),
+      at("1796600400.000001"),
+    ];
+    const picked = pickFromSearch(matches, ME, users, 1796600500);
+    expect(picked.map((p) => `${p.kind}:${p.message.ts}`)).toEqual(["dm:1796600700.000001", "mention:1796600700.000002"]);
+    expect(picked[0].channelName).toBe("Ann");
+    expect(picked[1].channelName).toBe("proj-x");
+    expect(picked[1].message.thread_ts).toBe("1796600600.000001");
+  });
+});
+
+describe("collect: catching up with Slack search", () => {
+  /** A slackcli that answers `search messages` from files: dm-<page>.json for to:me, at-<page>.json for the @ query. */
+  function fakeSlack(pages: Record<string, unknown>): { dir: string; queries: () => string[] } {
+    const dir = mkdtempSync(join(tmpdir(), "sidekick-fake-slack-"));
+    for (const [name, body] of Object.entries(pages)) writeFileSync(join(dir, `${name}.json`), JSON.stringify(body));
+    const script = join(dir, "slackcli");
+    writeFileSync(script, `#!/bin/sh
+q="$3"; page=1
+while [ $# -gt 0 ]; do [ "$1" = "--page" ] && page="$2"; shift; done
+echo "$q page $page" >> "${dir}/queries.log"
+case "$q" in to:me*) f=dm ;; *) f=at ;; esac
+cat "${dir}/$f-$page.json" 2>/dev/null
+exit 0
+`, { mode: 0o755 });
+    return { dir, queries: () => (Bun.spawnSync(["cat", join(dir, "queries.log")]).stdout.toString().trim().split("\n")) };
+  }
+
+  async function withSlack<T>(dir: string, fn: () => Promise<T>): Promise<T> {
+    const prev = process.env.SIDEKICK_SLACKCLI;
+    process.env.SIDEKICK_SLACKCLI = join(dir, "slackcli");
+    try {
+      return await fn();
+    } finally {
+      if (prev === undefined) delete process.env.SIDEKICK_SLACKCLI;
+      else process.env.SIDEKICK_SLACKCLI = prev;
+    }
+  }
+
+  const seeded = (since: string, cursor?: string) => {
+    const db = freshDb();
+    const meta = db.prepare("INSERT INTO meta (k, v) VALUES (?, ?)");
+    meta.run("slack.whoami", JSON.stringify({ userId: "UME", workspace: "w" }));
+    meta.run("slack.users", JSON.stringify({ U1: { name: "Ann", bot: false }, UBOT: { name: "Jira", bot: true } }));
+    meta.run("slack.since", since);
+    if (cursor) meta.run("slack.search_cursor", cursor);
+    return db;
+  };
+  const dm = (ts: string, user = "U1") => ({ ts, user, text: "在吗", channel: { id: "D1", name: user }, permalink: `https://w.slack.com/archives/D1/p${ts.replace(".", "")}` });
+  const at = (ts: string) => ({ ts, user: "U1", text: "<@UME> 看下", channel: { id: "C1", name: "proj-x" }, permalink: `https://w.slack.com/archives/C1/p${ts.replace(".", "")}?thread_ts=1796601000.000001` });
+
+  test("pages back to the cursor, keeps DMs and @me once, and moves the cursor on", async () => {
+    const cursor = 1796602000;
+    const { dir, queries } = fakeSlack({
+      // newest first; page 2 reaches past the cursor minus its overlap (600 s), so there is no page 3
+      "dm-1": { pages: 3, matches: [dm("1796602500.000001"), dm("1796602400.000001", "UBOT")] },
+      "dm-2": { pages: 3, matches: [dm("1796601500.000001"), dm("1796601300.000001")] },
+      "dm-3": { pages: 3, matches: [dm("1796601200.000001")] },
+      "at-1": { pages: 1, matches: [at("1796602300.000001")] },
+    });
+    const db = seeded("1796601000", String(cursor));
+    const before = Date.now() / 1000;
+    expect(await withSlack(dir, () => collectSlack(db))).toBe(3);
+    const rows = db.prepare("SELECT kind, channel, channel_name, ts, thread_ts, user_name FROM events ORDER BY ts").all();
+    expect(rows).toEqual([
+      { kind: "dm", channel: "D1", channel_name: "Ann", ts: "1796601500.000001", thread_ts: null, user_name: "Ann" },
+      { kind: "mention", channel: "C1", channel_name: "proj-x", ts: "1796602300.000001", thread_ts: "1796601000.000001", user_name: "Ann" },
+      { kind: "dm", channel: "D1", channel_name: "Ann", ts: "1796602500.000001", thread_ts: null, user_name: "Ann" },
+    ]);
+    expect(queries().map((q) => q.replace(/ after:\S+/, ""))).toEqual(["to:me page 1", "to:me page 2", "<@UME> page 1"]);
+    expect(Number((db.prepare("SELECT v FROM meta WHERE k = 'slack.search_cursor'").get() as { v: string }).v)).toBeGreaterThanOrEqual(before);
+    // the next catch-up finds the same messages again (overlap): nothing new
+    expect(await withSlack(dir, () => collectSlack(db))).toBe(0);
+  });
+
+  test("messages before the first collect are left alone", async () => {
+    const { dir } = fakeSlack({ "dm-1": { pages: 1, matches: [dm("1796601100.000001"), dm("1796600900.000001")] } });
+    const db = seeded("1796601000", "1796601200");
+    expect(await withSlack(dir, () => collectSlack(db))).toBe(1);
+  });
+
+  test("the first catch-up looks back only its overlap, not to the first collect: no old backlog", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const { dir } = fakeSlack({ "dm-1": { pages: 1, matches: [dm(`${now - 60}.000001`), dm(`${now - 3600}.000001`)] } });
+    const db = seeded("1796601000");
+    expect(await withSlack(dir, () => collectSlack(db))).toBe(1);
+    expect((db.prepare("SELECT ts FROM events").get() as { ts: string }).ts).toBe(`${now - 60}.000001`);
+  });
+
+  test("no match prints nothing", async () => {
+    const { dir } = fakeSlack({});
+    expect(await withSlack(dir, () => collectSlack(seeded("1796601000", "1796601200")))).toBe(0);
   });
 });
 
@@ -707,35 +807,35 @@ describe("channel names by id", () => {
   });
 });
 
-describe("what on the Slack socket means collect now", async () => {
-  const { shouldCollect } = await import("../src/listener.ts");
-  test("others' DMs and @me, not mine, not edits; a bot_id with a person leaves it to the collect", async () => {
+describe("what the Slack socket tells the daemon", async () => {
+  const { heard } = await import("../src/listener.ts");
+  test("someone else's new message, whatever kind: the daemon picks; edits and reactions are nothing", async () => {
     const st = { droppedSinceHello: false };
-    expect(shouldCollect({ type: "message", user: "U1", is_dm: true }, "UME", st)).toBe(true);
-    expect(shouldCollect({ type: "message", user: "U1", mentions_me: true }, "UME", st)).toBe(true);
-    expect(shouldCollect({ type: "message", user: "U1" }, "UME", st)).toBe(false);
-    expect(shouldCollect({ type: "message", user: "UME", is_dm: true }, "UME", st)).toBe(false);
-    // maybe a person sending through an assistant app: collectSlack looks the author up (isBotMessage)
-    expect(shouldCollect({ type: "message", user: "U1", bot_id: "B1", is_dm: true }, "UME", st)).toBe(true);
-    expect(shouldCollect({ type: "message", bot_id: "B1", is_dm: true }, "UME", st)).toBe(false);
-    expect(shouldCollect({ type: "message", user: "U1", is_dm: true, changed: true }, "UME", st)).toBe(false);
-    expect(shouldCollect({ type: "reaction_added", user: "U1" }, "UME", st)).toBe(false);
+    const msg = { type: "message", channel_id: "C1", ts: "1.1", user: "U1" };
+    expect(heard({ ...msg, is_dm: true }, "UME", st)).toBe("message");
+    expect(heard({ ...msg, mentions_me: true }, "UME", st)).toBe("message");
+    expect(heard(msg, "UME", st)).toBe("message");
+    // maybe a person sending through an assistant app: slack.ts looks the author up (isBotMessage)
+    expect(heard({ ...msg, bot_id: "B1" }, "UME", st)).toBe("message");
+    expect(heard({ ...msg, user: undefined, bot_id: "B1" }, "UME", st)).toBeNull();
+    expect(heard({ ...msg, changed: true }, "UME", st)).toBeNull();
+    expect(heard({ type: "reaction_added", channel_id: "C1", ts: "1.1", user: "U1" }, "UME", st)).toBeNull();
   });
 
   test("my own new messages are told apart, for checking reply drafts", async () => {
-    const { isMyMessage } = await import("../src/listener.ts");
-    expect(isMyMessage({ type: "message", user: "UME", channel_id: "D1" }, "UME")).toBe(true);
-    expect(isMyMessage({ type: "message", user: "U1", channel_id: "D1" }, "UME")).toBe(false);
-    expect(isMyMessage({ type: "message", user: "UME", channel_id: "D1", changed: true }, "UME")).toBe(false);
-    expect(isMyMessage({ type: "message", user: "", channel_id: "D1" }, "")).toBe(false);
+    const st = { droppedSinceHello: false };
+    const mine = { type: "message", user: "UME", channel_id: "D1", ts: "1.1" };
+    expect(heard(mine, "UME", st)).toBe("mine");
+    expect(heard({ ...mine, changed: true }, "UME", st)).toBeNull();
+    expect(heard({ ...mine, user: "" }, "", st)).toBeNull();
   });
 
   test("a reconnect after a drop catches up once; the first hello does not", async () => {
     const st = { droppedSinceHello: false };
-    expect(shouldCollect({ type: "hello" }, "UME", st)).toBe(false);
-    expect(shouldCollect({ type: "disconnected", error: "x" }, "UME", st)).toBe(false);
-    expect(shouldCollect({ type: "hello" }, "UME", st)).toBe(true);
-    expect(shouldCollect({ type: "hello" }, "UME", st)).toBe(false);
+    expect(heard({ type: "hello" }, "UME", st)).toBeNull();
+    expect(heard({ type: "disconnected", error: "x" }, "UME", st)).toBeNull();
+    expect(heard({ type: "hello" }, "UME", st)).toBe("reconnected");
+    expect(heard({ type: "hello" }, "UME", st)).toBeNull();
   });
 });
 

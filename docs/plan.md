@@ -113,17 +113,22 @@ new → queued → running ─┬→ done / closed
 
 | 源 | 怎么拉 | 去重键 | 说明 |
 |---|---|---|---|
-| Slack | `slackcli conversations unread`，**只收两类**（2026-11-13 定）：1:1 私信我（含其中的 thread），以及在频道、群聊、thread 里 @ 我本人。我参与过的 thread 里其他人的回复、@here / @channel、群聊闲聊都不收 | channel + 消息 ts | 已跑通 |
+| Slack | 实时 socket 推来的消息直接入库，加 `slackcli search messages` 兜底（见下面「采集不看已读」）。**只收两类**（2026-11-13 定）：1:1 私信我（含其中的 thread），以及在频道、群聊、thread 里 @ 我本人。我参与过的 thread 里其他人的回复、@here / @channel、群聊闲聊都不收 | channel + 消息 ts | 已跑通 |
 | GitHub | `gh api notifications`（participating），用 `since` 拉增量，间隔跟随 `X-Poll-Interval` | thread id + updated_at | 不标已读，保持只读 |
 | Jira | `acli jira workitem search --jql '<profile jql> AND updated >= "<上次>"' --json`，命中的单再用 `view` / `comment list` 看变了什么 | key + 最新评论 id + 状态 | acli 已 OAuth 登录。search 的 JSON 不带 updated 字段，所以靠 JQL 的时间窗 + 二次查询 |
 | 手动 | app 输入框，或 `sidekick add "<文字或链接>"` | 无 | 一期测试主要靠它 |
 
-**机器人按发信人账号判断**（2026-11-27，会话 5da78574；`slack.ts` 的 `isBotMessage`）。有人通过助手 app 代发消息（Slack 里的 Claude、内部的助手），消息会带上那个 app 的 `bot_id`，但发信人是本人，和真正的 bot 回复在消息上看不出区别。所以带 `bot_id` 的消息先查发信人账号（`users info` 的 `is_bot`），不是机器人账号就当人发的处理；每个账号只查一次，缓存在账本的 meta 里。查不到的仍当机器人。实时 socket 上带 `bot_id` 但有发信人的消息也会触发采集，由采集时来判断。
+**机器人按发信人账号判断**（2026-11-27，会话 5da78574；`slack.ts` 的 `isBotMessage`）。有人通过助手 app 代发消息（Slack 里的 Claude、内部的助手），消息会带上那个 app 的 `bot_id`，但发信人是本人，和真正的 bot 回复在消息上看不出区别。所以由发信人账号决定（`users info` 的 `is_bot`），不是机器人账号就当人发的处理；每个账号只查一次，连同名字缓存在账本 meta 的 `slack.users` 里。search 结果不带 `bot_id`，机器人账号发的私信也靠账号认出来。查不到的账号，消息带 `bot_id` 就当机器人，不带就当人。Slackbot 的账号 `USLACK` 查不到，直接当机器人。
+
+**采集不看已读**（2026-12-07，使用者拍板，会话 8550431a）。Slack 开着时消息几乎都是秒读，按未读采集会把这些消息全漏掉（12-07 白天至少漏了 13 条私信和 @）。现在有两条路，判断规则是同一个（`slack.ts` 的 `pickMessage`），在 Slack 里读没读过都收：
+- **socket**：`slackcli listen` 的 message 行自带 channel、ts、thread_ts、发信人、正文，私信我或 @ 我的消息一到就直接建 event（`keepSocketMessage`），不再调 Slack 读消息。
+- **search 兜底**（`collectSlack`）：`to:me`（私信）和 `<@我>`（@ 我）两条搜索，按时间倒序翻页，翻到游标为止。游标（meta `slack.search_cursor`）是上一次兜底的开始时间，每次往前多看 10 分钟，抵消 search 的索引延迟。第一次兜底也只往回看 10 分钟，不会把以前的积压扫进来。每个轮询间隔跑一次，socket 连着时也跑（socket 可能漏帧），重连后立刻跑一次。每次两条搜索，通常各 1 页，1～2 秒。
+- **去重**：socket、search、认领 thread 的读取都用 `slack:<channel>:<ts>` 作 `dedupe_key`，谁先到算谁的。
+- 我已经在 Slack 里回过的消息也照样收，进 inbox 或建任务，回不回由我在卡片上判断。
 
 **实时：`slackcli listen`**（2026-11-13，2026-11-16 改成可选）。开了实时模式时，daemon 常驻一个 `slackcli listen` 子进程。listen 连的是 Slack 网页版自己用的事件 websocket，移植自 slk（github.com/luoxiu/slk），已推到我的 fork lilong7676/slackcli 的 `feat/listen` 分支。sidekick 在 package.json 里把 slackcli 锁到这个分支上的一个 commit（具体是哪个以 package.json 为准），daemon 和 agent 都通过 `bin/slackcli` 调用这一份，不依赖机器上装的版本，方便同事装。
 
-- **触发**：别人私信我、或 @ 我的新消息一到，去抖 2 秒后立刻跑一次采集，把 daemon 主循环提前唤醒。断线重连后补采一次。轮询（`pollMinutes`）保留，兜底用。
-- **实测**：一条真实私信从发出到任务开始处理约 20 秒，原来最长 5 分钟。其中约 17 秒耗在 `conversations unread` 上。以后可以直接拿 socket 推来的消息建任务，能压到几秒。
+- **用法**：别人私信我、或 @ 我的新消息一到就直接入库（见上面「采集不看已读」），并提前唤醒 daemon 主循环；被认领 thread 里的新消息只读那一个 thread。断线重连后立刻用 search 补一次。轮询（`pollMinutes`）一直在跑，兜底用。
 - **坑：`agent_version` 必须是一个 Slack 认可的网页版构建号。** 留空时，网关接受升级之后一个字节都不发；填了不认识的值，网关回 `force_reload`。listen 默认带 slk 实测可用的那个值，并可以用 `--agent-version` 覆盖。哪天 Slack 不再认这个值，`disconnected` 里会写明 force_reload。
 - **默认关，在设置里开**（2026-11-16）。socket 不是官方接口，Slack 一改版就可能失效，所以推广时让每个人自己决定。打开时面板先讲清楚这一点，确认后才生效。轮询一直在跑，不受开关影响；轮询间隔也能在设置里改（1–60 分钟，留空跟 profile 走），两项都不用重启 daemon。
 - **自动回退**（`src/realtime.ts`）：出现下面任一情况，就停掉 listen，只靠轮询，15 分钟后再试，并弹一次本机通知。重试又失败不会再通知；重连后稳定 10 分钟，才算一轮新的。
@@ -131,8 +136,8 @@ new → queued → running ─┬→ done / closed
   - 3 分钟一直没连上（刚启动时，或断线后）。
   - 登录失效（listen 退出码 2）或 `force_reload`（Slack 不再认 listen 带的网页版版本号）。这两种重连也没用，立刻回退。
 - 面板顶部显示「实时 / 连接中 / 已回退轮询 / 轮询」；设置页「Slack 连接」有实时状态、回退原因、下次重试时间、上次采集结果和下次采集时间，回退时可以点「现在重试实时」。
-- **所有 slackcli 调用都是异步进程**（2026-11-13）。原来同步调用时，一次采集（约 18 秒，几乎都花在 `conversations unread --messages` 上）会卡住整个 daemon。改成异步后实测，采集期间面板接口最慢 31 毫秒；实时监听从启动到连上也从 19 秒降到 1 秒。
-- **安全评审已通过**（2026-11-16，使用者告知，会话 299d615c）：继续用浏览器登录态和网页版内部接口（未读、草稿、实时 socket）。Slack 访问都收在 `slack.ts` 和 `listener.ts` 两个文件里，哪天要换成官方 Slack App（用户授权 xoxp + Socket Mode + Web API），只动这两处。
+- **所有 slackcli 调用都是异步进程**（2026-11-13）。一次 Slack 调用可能要几秒，Slack 慢时要等到 90 秒超时，同步调用会卡住整个 daemon。异步后实测，采集期间面板接口最慢 31 毫秒；实时监听从启动到连上 1 秒。
+- **安全评审已通过**（2026-11-16，使用者告知，会话 299d615c）：继续用浏览器登录态和网页版内部接口（搜索、草稿、实时 socket）。Slack 访问都收在 `slack.ts` 和 `listener.ts` 两个文件里，哪天要换成官方 Slack App（用户授权 xoxp + Socket Mode + Web API），只动这两处。
 
 **原地派活：在 Slack 消息上点一个约定的 emoji。** 不用改 slackcli，slackcli 0.19.1 已实测通过：
 
@@ -192,6 +197,7 @@ emoji 选一个工作区里很少有人用的，最好是自定义的。Slack �
 - **没人接时提醒。** `handler: desktop` 下有两种提醒，诊断里也有一项：
   - inbox 断了时弹一次系统通知。「断了」指它的等待进程被停掉（认领立刻放开），或者 10 分钟没续心跳（`inboxHeld`），并且持续 30 秒以上；只是重挂一下等待不算。桌面 app 重启会停掉所有后台等待，会话也不会被唤醒，要使用者回到 inbox 说一句「继续」。
   - inbox 里有消息等了 5 分钟以上、又没有 inbox 会话在等时，也弹一次，最多一小时一次。
+  - 系统通知一闪就过，也可能被系统设置挡掉，所以 inbox 断着的这段时间，菜单栏图标一直带 ⚠︎（2026-12-07，会话 8550431a）。悬停提示和右键菜单里写着几条私信 / @ 在等、回 inbox 说「继续」；面板顶部显示「Slack inbox 断了」。inbox 一重新挂上，这些提示就消失。数据来自 `/api/state` 的 `desk`（`desk.ts` 的 `DeskStatus`）。
 - **切回 sidekick 时**，没交出去的消息由 intake 照常建成任务。
 
 ## 6. 执行器
@@ -309,7 +315,7 @@ claude -p "<prompt>"
   - daemon 侧检查：工作区配置、常驻服务（launchd）、Claude Code（版本、是否登录）、锁定的 slackcli（含不含 listen）、Slack 登录（auth.test）、最近一次采集、实时连接、账本。
   - app 侧检查（只有菜单栏 app 能看到，经 `sidekickAsk` 桥接回传）：app 是否装在「应用程序」里、通知权限、开机自动启动。
   - 什么时候自动跑：daemon 启动 1 分钟后，之后每 6 小时；采集失败后提前跑，但至少隔 30 分钟。新出现的失败项弹一次本机通知，同一项一直坏着不重复通知。顶部有异常时显示「诊断：N 项异常」，点它直接跳到诊断。
-- **终止和删除**：运行中的任务点「终止」立刻结束进程；「删除记录」删掉任务、运行、日志文件、审批卡和 Slack 里的草稿，「已结束」页可以一键清空。原始消息的去重记录保留，免得同一条未读消息被再收一次。
+- **终止和删除**：运行中的任务点「终止」立刻结束进程；「删除记录」删掉任务、运行、日志文件、审批卡和 Slack 里的草稿，「已结束」页可以一键清空。原始消息的去重记录保留，免得同一条消息被再收一次。
 - 以上在真机上都点过（2026-11-13）：设置、终止、删除在浏览器里实测；⌘V 粘贴、独立窗口、右键重启 daemon 由我在菜单栏 app 里确认。
 - **独立窗口**：面板顶部「⧉ 窗口」或右键「打开窗口」。窗口打开时 app 变成普通 app（Dock 图标、⌘Tab），关掉变回只在菜单栏。补了隐藏的「编辑」主菜单，⌘V / ⌘C / ⌘A 在面板和窗口里都能用。
 - **和 daemon 通信**：daemon 在 127.0.0.1 随机端口起 HTTP 服务，token 写进权限 0600 的本地文件，实时更新走 SSE。
@@ -360,7 +366,7 @@ claude -p "<prompt>"
   | 已在真实环境验证 | 手动任务端到端；工具审批端到端（出卡 → `sidekick approve` → 原地继续）；在我自己的 DM 里实测了四个 Slack 写操作（给自己发提醒、加 reaction、建草稿再删、建草稿再发）；guard 拦截 |
   | 还差 | 装 launchd 常驻后，等真实新消息走完一遍处理 → reaction → 审批 → 发出，然后对照一周 |
 - 不在这一期：原地派活的 emoji、app、GitHub 和 Jira 源、等待和唤醒。
-- 采集只看**未读**。我在 Slack 里先看过的消息，sidekick 不会再处理。这条沿用 slack-inbox 的做法：我自己看过的，我自己处理。
+- 采集不看已读：私信我和 @ 我的消息在 Slack 里读没读过都收（§4「采集不看已读」）。
 
 **Phase 2：app**
 

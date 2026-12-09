@@ -2,8 +2,9 @@ import AppKit
 import ServiceManagement
 
 /// Menu bar item: left click toggles the panel, right click shows the menu. The badge is the
-/// number of things waiting for me (pending approvals + needs-me + failed). The same page can
-/// also open in a normal window, which then gets a Dock icon and ⌘Tab like any app.
+/// number of things waiting for me (pending approvals + needs-me + failed), with a ⚠︎ in front while
+/// the Slack inbox session of the Claude desktop app is gone. The same page can also open in a
+/// normal window, which then gets a Dock icon and ⌘Tab like any app.
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
@@ -14,6 +15,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let client = DaemonClient()
     private var timer: Timer?
     private var lastRuntime: Runtime?
+    /** The Slack inbox is gone (handler desktop): told on the badge and in the menu until it is back. */
+    private var inboxGone: DeskStatus?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Without a main menu an accessory app has nowhere to route ⌘V / ⌘C / ⌘A, so paste
@@ -118,6 +121,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func showMenu() {
         let menu = NSMenu()
+        if let gone = inboxGone {
+            menu.addItem(withTitle: inboxGoneText(gone), action: nil, keyEquivalent: "").isEnabled = false
+            menu.addItem(withTitle: L("回到 Claude 桌面 app 的 Slack inbox 会话说一句「继续」", "Go back to the Slack inbox session in the Claude desktop app and say \"continue\""), action: nil, keyEquivalent: "").isEnabled = false
+            menu.addItem(.separator())
+        }
         menu.addItem(withTitle: L("打开窗口", "Open window"), action: #selector(openWindow), keyEquivalent: "").target = self
         menu.addItem(withTitle: L("重新加载", "Reload"), action: #selector(reloadAll), keyEquivalent: "r").target = self
         menu.addItem(withTitle: L("重启 daemon", "Restart daemon"), action: #selector(restartDaemon), keyEquivalent: "").target = self
@@ -214,22 +222,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let approvals = try await client.approvals()
                 let tasks = try await client.attentionTasks()
                 await MainActor.run {
+                    self.inboxGone = state.desk?.inbox == "gone" ? state.desk : nil
                     self.setBadge(state.attention ?? 0, online: true)
                     self.notifier.announce(approvals: approvals, tasks: tasks, show: state.notifyMacos ?? true)
                     self.notifier.announceDeleted(state.draftsDeleted ?? [], show: state.notifyMacos ?? true)
                 }
             } catch {
-                await MainActor.run { self.setBadge(0, online: false) }
+                await MainActor.run {
+                    self.inboxGone = nil
+                    self.setBadge(0, online: false)
+                }
             }
         }
     }
 
     private func setBadge(_ count: Int, online: Bool) {
         guard let button = statusItem.button else { return }
-        button.title = count > 0 ? " \(count)" : ""
+        let warn = inboxGone != nil ? " ⚠︎" : ""
+        button.title = warn + (count > 0 ? " \(count)" : "")
         button.appearsDisabled = !online
-        button.toolTip = !online ? L("连不上 sidekick daemon", "Can't reach the sidekick daemon")
-            : count == 0 ? "sidekick"
+        let things = count == 0 ? "sidekick"
             : L("\(count) 件事要你处理", count == 1 ? "1 thing needs you" : "\(count) things need you")
+        button.toolTip = !online ? L("连不上 sidekick daemon", "Can't reach the sidekick daemon")
+            : inboxGone.map { "\(inboxGoneText($0))\n\(things)" } ?? things
+    }
+
+    private func inboxGoneText(_ d: DeskStatus) -> String {
+        d.waiting > 0
+            ? L("Slack inbox 断了，\(d.waiting) 条私信 / @你 在等", "Slack inbox stopped: \(d.waiting) DM(s) / @-mention(s) waiting")
+            : L("Slack inbox 断了，新的私信 / @你 没人接", "Slack inbox stopped: new DMs / @-mentions go unanswered")
     }
 }

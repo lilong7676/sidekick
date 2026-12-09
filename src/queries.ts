@@ -222,7 +222,7 @@ export async function cancel(db: Database, id: string, discardDraft: DiscardDraf
 /**
  * Delete a task's records: the task, its runs and their log files, its approval cards, and any of
  * its replies still sitting as drafts in Slack. Its Slack events stay (marked "deleted") because
- * they are what stops the same unread message from being picked up again.
+ * they are what stops the same message from being picked up again.
  */
 export async function deleteTask(db: Database, id: string, discardDraft: DiscardDraft = deleteDraft): Promise<void> {
   await cancel(db, id, discardDraft);

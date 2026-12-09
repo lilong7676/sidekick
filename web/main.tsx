@@ -1528,6 +1528,16 @@ function App() {
             const chip = realtimeChip(state.slack.realtime);
             return <span class={`chip ${chip.tone}`} title={chip.title}>{chip.text}</span>;
           })()}
+          {state?.desk?.inbox === "gone" && (
+            <span class="chip bad" title={t(
+              "Claude 桌面 app 里的 Slack inbox 会话没在等（桌面 app 重启会停掉所有后台等待），私信和 @你 没人接。回到那个会话说一句「继续」，或者新开一个。",
+              "The Slack inbox session in the Claude desktop app is not waiting (restarting the desktop app stops every background wait), so DMs and @-mentions go unanswered. Go back to it and say \"continue\", or start a new one.",
+            )}>
+              {state.desk.waiting
+                ? t(`Slack inbox 断了 · ${state.desk.waiting} 条在等`, `Slack inbox stopped · ${state.desk.waiting} waiting`)
+                : t("Slack inbox 断了", "Slack inbox stopped")}
+            </span>
+          )}
           {state?.doctor && state.doctor.fail + state.doctor.warn > 0 && (
             <button class={`chip ${state.doctor.fail ? "bad" : "warn"}`} title={t("打开诊断看怎么修", "Open diagnostics to see how to fix it")} onClick={() => { setSettingsOpen("doctor"); setPersonaOpen(false); setSelected(null); }}>
               {state.doctor.fail

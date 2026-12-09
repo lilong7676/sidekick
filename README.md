@@ -22,7 +22,7 @@ sidekick watches your Slack DMs and the messages that @-mention you. For each on
 ## How it works
 
 ```
-an unread DM to you, or a message that @-mentions you
+a DM to you, or a message that @-mentions you (read in Slack or not)
   → the agent (Claude Code, one session per conversation): does this need a reply?
     if so, it checks the facts and drafts one → approval card; the draft also waits in Slack's message box
   → you approve it in the app, or edit and send it yourself in Slack → the card closes
