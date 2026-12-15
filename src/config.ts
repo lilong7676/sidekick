@@ -12,6 +12,9 @@ import { t } from "./i18n.ts";
 import { isSafeRelative } from "./persona.ts";
 import { expandHome, HOME } from "./util.ts";
 
+/** A Slack emoji name as the API takes it: no colons; a workspace's custom ones look the same. */
+export const EMOJI_NAME = /^[a-z0-9_+'-]+$/;
+
 export const ENGINE_CONFIG = join(HOME, ".config/sidekick/config.yaml");
 
 const EngineSchema = z.object({
@@ -29,7 +32,7 @@ const ProfileSchema = z.object({
      * Emoji (name without colons; a custom one of the workspace works) put on a message the moment a
      * session takes it up, so whoever wrote it knows it is being worked on (pickup.ts). null: none.
      */
-    pickupReaction: z.string().regex(/^[a-z0-9_+'-]+$/, "an emoji name such as eyes, without colons").nullable().default("eyes"),
+    pickupReaction: z.string().regex(EMOJI_NAME, "an emoji name such as eyes, without colons").nullable().default("eyes"),
   }),
   /** The agent that handles each Slack task (one session per task). */
   agent: z.object({

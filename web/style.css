@@ -210,3 +210,4 @@ code.path { font-size: 12px; word-break: break-all; }
 .getting-started { margin: 10px 12px 0; }
 .gs-head { display: flex; justify-content: space-between; align-items: baseline; margin: 0 2px 6px; }
 .settings .row-control input.time { width: auto; padding: 4px 6px; }
+.settings .row-control input.emoji { width: 150px; padding: 4px 6px; }

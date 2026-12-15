@@ -796,8 +796,9 @@ interface SettingsView {
   skipUsers: string[]; skipChannels: string[]; workHours: { start: number; end: number; weekends: boolean } | null;
   autoFull: { windows: Array<{ start: number; end: number }>; weekends: boolean } | null;
   signReplies: boolean;
+  pickupReaction: string | null;
   language: LangSetting;
-  defaults:{ model: string; effort: string | null; pollMinutes: number }; models: string[]; efforts: string[]; restartNeeded?: boolean;
+  defaults:{ model: string; effort: string | null; pollMinutes: number; pickupReaction: string | null }; models: string[]; efforts: string[]; restartNeeded?: boolean;
 }
 
 const POLL_CHOICES = [1, 2, 3, 5, 10, 15, 30, 60];
@@ -938,6 +939,24 @@ function Row({ label, hint, children }: { label: ComponentChildren; hint?: Compo
       </div>
       {children && <div class="row-control">{children}</div>}
     </div>
+  );
+}
+
+/** An emoji name, saved when the field is left or Enter pressed; back to the saved one if that fails. */
+function EmojiField({ value, busy, onSave }: { value: string; busy: boolean; onSave: (emoji: string) => Promise<boolean> }) {
+  const [v, setV] = useState(value);
+  useEffect(() => setV(value), [value]);
+  const commit = async () => {
+    const emoji = v.trim().replace(/^:|:$/g, "");
+    if (!emoji || emoji === value) return setV(value);
+    if (!(await onSave(emoji))) setV(value);
+  };
+  return (
+    <>
+      <span class="muted">:</span>
+      <input class="emoji" value={v} disabled={busy} spellcheck={false} onInput={(e) => setV((e.target as HTMLInputElement).value)} onChange={commit} />
+      <span class="muted">:</span>
+    </>
   );
 }
 
@@ -1163,6 +1182,28 @@ function Settings({ state, focus, onBack, onLangChanged }: { state: State | null
         >
           <Switch on={s.signReplies} disabled={busy} onChange={(on) => save("mode", { signReplies: on }, on ? t("之后的回复会带署名行。", "Replies from now on carry the signature line.") : t("之后的回复不带署名行。", "Replies from now on have no signature line."))} />
         </Row>
+        <Row
+          label={t("接手时点表情", "Pickup reaction")}
+          hint={t("私信你、@你的消息，一被接手（Claude 桌面 app 的会话取走，或 sidekick 开始处理）就以你的名义点这个表情，让对方知道在处理了。thread 里没 @你的回复不点；一个对话只点一个，「谢谢」「好的」这类不点。", "A DM or @-mention of you gets this emoji from you as soon as it is taken up (a Claude desktop app session takes it, or sidekick starts on it), so the sender knows it is being worked on. Not on replies in a thread that do not @ you; one per conversation; none on a “thanks” or an “ok”.")}
+        >
+          <Switch
+            on={s.pickupReaction !== null}
+            disabled={busy}
+            onChange={(on) => {
+              const emoji = s.defaults.pickupReaction ?? "eyes";
+              save("mode", { pickupReaction: on ? emoji : false }, on ? t(`之后接手的消息会点 :${emoji}:。`, `Messages taken up from now on get :${emoji}:.`) : t("之后接手的消息不点表情。", "Messages taken up from now on get no emoji."));
+            }}
+          />
+        </Row>
+        {s.pickupReaction !== null && (
+          <Row label={t("表情名", "Emoji name")} hint={t("不带冒号，工作区自建的表情也行。", "Without colons; a custom emoji of your workspace works too.")}>
+            <EmojiField
+              value={s.pickupReaction}
+              busy={busy}
+              onSave={(emoji) => save("mode", { pickupReaction: emoji }, t(`之后接手的消息会点 :${emoji}:。`, `Messages taken up from now on get :${emoji}:.`))}
+            />
+          </Row>
+        )}
         <Row
           label={t("定时全托管", "Scheduled full auto")}
           hint={s.mode === "full"

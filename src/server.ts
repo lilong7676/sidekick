@@ -18,7 +18,7 @@ import { MAX_PERSONA_CHARS, PERSONA_TEMPLATE, PersonaConflict, readPersona, refi
 import type { SlackStatus } from "./realtime.ts";
 import { trialSamples, type Trials } from "./trial.ts";
 import { addManualTask, cancel, clearFinished, continueInClaude, deleteTask, mute, processNow, unmute, slackPeople, fingerprint, handback, listTasks, parseLogLine, pendingApprovals, readRunLog, recentlyDeletedDrafts, stateSummary, takeover, taskDetail, type TaskFilter } from "./queries.ts";
-import { EFFORTS, loadSettings, MODELS, readEngineConfig, updateSettings } from "./settings.ts";
+import { EFFORTS, loadSettings, MODELS, pickupEmoji, readEngineConfig, updateSettings } from "./settings.ts";
 import { SUGGESTED_ROOT, useWorkspace } from "./setup.ts";
 import type { SlackLogin } from "./slacklogin.ts";
 import { lang, t } from "./i18n.ts";
@@ -50,10 +50,11 @@ function settingsView(profile: Profile, file?: string) {
     workHours: s.workHours,
     autoFull: s.autoFull,
     signReplies: s.signReplies,
+    pickupReaction: pickupEmoji(s, profile.slack.pickupReaction),
     language: s.language,
     notifyMacos: s.notifyMacos ?? profile.notify.macos,
     notifySlackDm: s.notifySlackDm ?? profile.notify.slackSelfDm,
-    defaults: { model: profile.agent.model, effort: profile.agent.effort ?? null, pollMinutes: profile.slack.pollMinutes },
+    defaults: { model: profile.agent.model, effort: profile.agent.effort ?? null, pollMinutes: profile.slack.pollMinutes, pickupReaction: profile.slack.pickupReaction },
     models: MODELS,
     efforts: EFFORTS,
   };
@@ -311,6 +312,7 @@ export function startServer(deps: ServerDeps): Served {
           workHours: b.workHours,
           autoFull: b.autoFull,
           signReplies: b.signReplies,
+          pickupReaction: b.pickupReaction === undefined || b.pickupReaction === null || b.pickupReaction === false ? b.pickupReaction : str(b.pickupReaction, "pickupReaction", 100),
           language: b.language === undefined ? undefined : str(b.language, "language", 10),
           notifyMacos: b.notifyMacos,
           notifySlackDm: b.notifySlackDm,

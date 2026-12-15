@@ -16,7 +16,7 @@ import { SlackLogin } from "./slacklogin.ts";
 import { checkForUpdate, type UpdateInfo } from "./update.ts";
 import type { RunHandle } from "./runner.ts";
 import { setLang, t } from "./i18n.ts";
-import { effectiveMode, loadSettings, timetableSwitch, uiLang } from "./settings.ts";
+import { effectiveMode, loadSettings, pickupEmoji, timetableSwitch, uiLang } from "./settings.ts";
 import { cachedMe, collectSlack, collectWatched, dmSelf, keepSocketMessage } from "./slack.ts";
 import { claimOf, type DeskStatus, inboxBacklog, inboxHeld, strandedInbox, WATCH_POLL_MS, WATCH_SAFETY_MS, watchedThreads } from "./desk.ts";
 import { inboxSkip, intakeSlack } from "./intake.ts";
@@ -366,7 +366,7 @@ export async function runDaemon(profiles: Profile[], opts: DaemonOptions = {}): 
           slack: !opts.noSlack && (settings.notifySlackDm ?? profile.notify.slackSelfDm),
         };
         // Whoever is waiting sees their message was taken up (pickup.ts); it never holds up the rest.
-        if (slackOn(profile)) await reactPickedUp(db, profile.slack.pickupReaction).catch((e) => log(`pickup: ${String(e).slice(0, 200)}`));
+        if (slackOn(profile)) await reactPickedUp(db, pickupEmoji(settings, profile.slack.pickupReaction)).catch((e) => log(`pickup: ${String(e).slice(0, 200)}`));
         await processDecisions(db, (id) => running.has(id), undefined, async (a, text) => {
           // Full mode said something on my behalf: always tell me what, so I can follow up.
           if (a.decision_note === AUTO_NOTE) await notifyAutoSent(db, a, text, { macos: settings.notifyMacos ?? profile.notify.macos, slack: !opts.noSlack });
