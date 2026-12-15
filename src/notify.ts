@@ -4,6 +4,7 @@
 
 import type { Database } from "bun:sqlite";
 import { execFileSync } from "node:child_process";
+import type { ReplyNotes } from "./approvals.ts";
 import type { ApprovalRow, EventRow, TaskRow } from "./db.ts";
 import { t } from "./i18n.ts";
 import { cachedMe, dmSelf, permalink } from "./slack.ts";
@@ -30,17 +31,42 @@ function linkOf(db: Database, task: TaskRow): string {
   return me && ev?.channel && ev.ts ? permalink(me, ev.channel, ev.ts, ev.thread_ts) : "";
 }
 
-/** Full mode sent a reply on my behalf: always tell me what was said, where. */
+/**
+ * Full mode sent a reply on my behalf: always tell me what was said, where, what it promised for me, what
+ * of that is mine to do (the banner then leads with it), and the candidates
+ * it was picked over, so I can take it back in the thread.
+ */
 export async function notifyAutoSent(db: Database, a: ApprovalRow, text: string, channels: { macos: boolean; slack: boolean }): Promise<void> {
   const task = db.prepare("SELECT * FROM tasks WHERE id = ?").get(a.task_id) as TaskRow | null;
-  if (channels.macos) macos(t("sidekick 已自动回复", "sidekick replied for you"), task?.title ?? a.task_id);
+  const title = task?.title ?? a.task_id;
+  const n = JSON.parse(a.payload) as ReplyNotes;
+  if (channels.macos) {
+    if (n.todo) macos(t("sidekick 替你答应了一件事", "sidekick promised something for you"), n.todo);
+    else macos(t("sidekick 已自动回复", "sidekick replied for you"), title);
+  }
   if (!channels.slack) return;
   try {
-    const head = t(`全托管已代你回复 · ${task?.title ?? a.task_id}`, `Full auto replied for you · ${task?.title ?? a.task_id}`);
-    await dmSelf(db, `${head}\n> ${clip(text, 600).replace(/\n/g, "\n> ")}\n${task ? linkOf(db, task) : ""}`);
+    await dmSelf(db, autoSentLine(n, text, title, task ? linkOf(db, task) : ""));
   } catch (e) {
     log(`notify: slack self DM failed: ${String(e).slice(0, 200)}`);
   }
+}
+
+/** The copy of a reply full mode sent, as the Slack DM to myself shows it. */
+export function autoSentLine(n: ReplyNotes, text: string, title: string, link: string): string {
+  const head = n.todo
+    ? t(`全托管已代你回复，有件事等你做 · ${title}`, `Full auto replied for you, something is on you · ${title}`)
+    : t(`全托管已代你回复 · ${title}`, `Full auto replied for you · ${title}`);
+  const quote = (s: string, max: number) => `> ${clip(s, max).replace(/\n/g, "\n> ")}`;
+  const lines = [head, quote(text, 600)];
+  if (n.commits) lines.push(t(`替你承诺了：${n.commits}`, `Promised for you: ${n.commits}`));
+  if (n.todo) lines.push(t(`:warning: 待你做：${n.todo}`, `:warning: On you: ${n.todo}`));
+  if (n.alternatives?.length) {
+    lines.push(t("没发的候选（要改口就在 thread 里补一句）：", "Candidates not sent (to change course, add a line in the thread):"));
+    for (const alt of n.alternatives) lines.push(quote(alt, 300));
+  }
+  if (link) lines.push(link);
+  return lines.join("\n");
 }
 
 /**

@@ -47,7 +47,7 @@ const SYSTEM_RULES = [
 /** Added in full mode: the agent's replies go out without me, so the bar for proposing one goes up. */
 const FULL_MODE_RULES = [
   "当前是全托管模式：你用 mcp__sidekick__propose 提交的 Slack 回复，会直接以使用者的名义发出，不再经过使用者确认。",
-  "只在结论有出处、不含时间排期范围等承诺、不碰决策模型红线时才提回复；拿不准就 report needs_me，不要提回复。",
+  "只在结论有出处时才提回复。要使用者承诺或拍板的，照常给候选：text 放你最推荐的那条，它会直接发出；另外的候选放进 options，连同 commits（替他承诺了什么）、todo（答应由他本人做的事）随副本私信给他。只有他能定的事（权限口径、存量客户影响）加 hold: true，等他挑。其他红线（话题敏感、对外、拿不出证据）和拿不准的，report needs_me，不要提回复。",
 ].join("\n");
 
 const KIND_LABEL: Record<string, string> = { dm: "私信给使用者", mention: "在频道、群聊或 thread 里 @ 了使用者" };
