@@ -10,7 +10,7 @@ import { startServer } from "../src/server.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "sidekick-server-"));
 const db = openDb(dir);
-const profile = { name: "test", root: dir, stateDir: dir, agent: { model: "m" }, slack: { pollMinutes: 5 }, notify: { macos: true, slackSelfDm: false }, persona: ["sidekick/me.md"] } as unknown as Profile;
+const profile = { name: "test", root: dir, stateDir: dir, agent: { model: "m" }, slack: { pollMinutes: 5, pickupReaction: "eyes" }, notify: { macos: true, slackSelfDm: false }, persona: ["sidekick/me.md"] } as unknown as Profile;
 const runtimeFile = join(dir, "runtime.json");
 const settingsFile = join(dir, "settings.json");
 const slack: SlackStatus = {
@@ -108,6 +108,15 @@ describe("slack status, settings, diagnosis", () => {
     expect(cleared).toMatchObject({ pollMinutes: null, realtime: true });
     expect((await send("POST", "/api/realtime/retry")).status).toBe(200);
     expect(retried).toBe(1);
+  });
+
+  test("the pickup reaction shows the one in force, and can be renamed or turned off", async () => {
+    const view = async (body: unknown) => (await (await send("PUT", "/api/settings", body)).json()) as { pickupReaction: string | null; defaults: { pickupReaction: string | null } };
+    expect(await view({ pickupReaction: "claude-logo-icon" })).toMatchObject({ pickupReaction: "claude-logo-icon", defaults: { pickupReaction: "eyes" } });
+    expect((await view({ pickupReaction: false })).pickupReaction).toBeNull();
+    expect((await send("PUT", "/api/settings", { pickupReaction: 3 })).status).toBe(400);
+    expect((await send("PUT", "/api/settings", { pickupReaction: "no spaces please" })).status).toBe(400);
+    expect((await view({ pickupReaction: null })).pickupReaction).toBe("eyes");
   });
 
   test("how long a conversation keeps its task: thread no limit and DM 2 h by default, both settable", async () => {

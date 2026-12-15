@@ -10,7 +10,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { z } from "zod";
-import { ENGINE_CONFIG } from "./config.ts";
+import { EMOJI_NAME, ENGINE_CONFIG } from "./config.ts";
 import { type Lang, LANG_SETTINGS, langFromPreferred, resolveLang, t } from "./i18n.ts";
 import { expandHome, HOME, log } from "./util.ts";
 
@@ -80,6 +80,14 @@ const SettingsSchema = z.object({
   }).nullable().default(null),
   /** Put a signature line above replies sidekick sends (approvals.ts replyBlocks). */
   signReplies: z.boolean().default(true),
+  /**
+   * Override the profile's slack.pickupReaction (pickup.ts): an emoji name, or false for none
+   * (unset: the profile decides). See pickupEmoji.
+   */
+  pickupReaction: z.union([
+    z.literal(false),
+    z.string().regex(EMOJI_NAME, { error: () => t("表情名只能有小写字母、数字和 _ + ' -，不带冒号，比如 eyes", "An emoji name has only lowercase letters, digits and _ + ' -, no colons: eyes, say") }),
+  ]).optional(),
   /** Interface language (i18n.ts): auto follows the Mac's system language. */
   language: z.enum(LANG_SETTINGS).default("auto"),
   /** Override the profile's notify.macos / notify.slackSelfDm (unset: the profile decides). */
@@ -88,6 +96,11 @@ const SettingsSchema = z.object({
 });
 
 export type Settings = z.infer<typeof SettingsSchema>;
+
+/** The pickup reaction in force: the setting when set (false: none), else the profile's. */
+export function pickupEmoji(s: Pick<Settings, "pickupReaction">, profileValue: string | null): string | null {
+  return s.pickupReaction === undefined ? profileValue : s.pickupReaction || null;
+}
 
 const DEFAULTS: Settings = SettingsSchema.parse({});
 
@@ -136,7 +149,7 @@ export interface SettingsPatch {
   threadMergeHours?: unknown; dmMergeHours?: unknown; continueIn?: unknown; handler?: unknown;
   notifyMacos?: unknown; notifySlackDm?: unknown;
   skipUsers?: unknown; skipChannels?: unknown; workHours?: unknown; autoFull?: unknown; signReplies?: unknown;
-  language?: unknown;
+  language?: unknown; pickupReaction?: unknown;
 }
 
 /**
@@ -157,9 +170,11 @@ export function updateSettings(patch: SettingsPatch, file = SETTINGS_FILE): Sett
   for (const k of ["skipUsers", "skipChannels", "workHours", "autoFull"] as const) {
     if (patch[k] !== undefined) next[k] = patch[k];
   }
-  for (const k of ["model", "effort", "pollMinutes", "notifyMacos", "notifySlackDm"] as const) {
-    if (patch[k] === null || patch[k] === "") delete next[k];
-    else if (patch[k] !== undefined) next[k] = patch[k];
+  // Typed as :emoji: it still means the name.
+  const emoji = typeof patch.pickupReaction === "string" ? patch.pickupReaction.trim().replace(/^:|:$/g, "") : patch.pickupReaction;
+  for (const [k, v] of [["model", patch.model], ["effort", patch.effort], ["pollMinutes", patch.pollMinutes], ["notifyMacos", patch.notifyMacos], ["notifySlackDm", patch.notifySlackDm], ["pickupReaction", emoji]] as const) {
+    if (v === null || v === "") delete next[k];
+    else if (v !== undefined) next[k] = v;
   }
   const parsed = SettingsSchema.safeParse(next);
   if (!parsed.success) throw new Error(t(`设置不合法：${z.prettifyError(parsed.error)}`, `Invalid settings: ${z.prettifyError(parsed.error)}`));

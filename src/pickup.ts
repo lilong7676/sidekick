@@ -17,13 +17,14 @@ export const REACTION_META = "slack.reaction";
 
 /**
  * Messages from someone else just taken up, not yet reacted to: by a desktop session (inbox or a
- * claimed thread), or by a sidekick task now running. Their kinds are the ones that ask something of me.
+ * claimed thread), or by a sidekick task now running. Only a DM or an @ of me: a reply in a thread I
+ * am in may be talking to someone else, and an emoji from me there would claim what is not mine.
  */
 export function pickedUp(db: Database, me: string | null, now = Date.now()): EventRow[] {
   const since = now - PICKUP_WINDOW_MS;
   return db.prepare(`
     SELECT e.* FROM events e LEFT JOIN tasks t ON t.id = e.task_id
-    WHERE e.source = 'slack' AND e.reacted_at IS NULL AND e.kind IN ('dm', 'mention', 'reply')
+    WHERE e.source = 'slack' AND e.reacted_at IS NULL AND e.kind IN ('dm', 'mention')
       AND e.channel IS NOT NULL AND e.ts IS NOT NULL AND (e.user_id IS NULL OR e.user_id != ?)
       AND ((e.delivered_at >= ? AND (e.delivered_to = ? OR e.delivered_to LIKE 'thread:%'))
         OR (t.status = 'running' AND t.updated_at >= ?))

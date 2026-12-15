@@ -37,6 +37,7 @@ describe("the pickup reaction", () => {
     event(db, { agoMs: PICKUP_WINDOW_MS + 1_000 }, now); // the daemon was down: too late
     event(db, { user_id: "UME" }, now);
     event(db, { kind: "mine" }, now);
+    event(db, { kind: "reply", to: "thread:C1:100.000001" }, now); // in my thread, but no @ of me
     task(db, "t1", "running", now);
     task(db, "t2", "queued", now);
     const running = event(db, { task: "t1" }, now);

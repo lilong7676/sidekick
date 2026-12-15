@@ -6,7 +6,7 @@ import { AUTO_NOTE, decide, processDecisions } from "../src/approvals.ts";
 import { getTask, openDb } from "../src/db.ts";
 import { proposeSlackReply } from "../src/mcp.ts";
 import { cancel, clearFinished, deleteTask, stateSummary } from "../src/queries.ts";
-import { effectiveMode, loadSettings, setWorkspaceRoot, timetableSwitch, updateSettings } from "../src/settings.ts";
+import { effectiveMode, loadSettings, pickupEmoji, setWorkspaceRoot, timetableSwitch, updateSettings } from "../src/settings.ts";
 import { writeMcpConfig } from "../src/runner.ts";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "sidekick-settings-"));
@@ -34,6 +34,19 @@ describe("settings", () => {
     expect(() => updateSettings({ mode: "yolo" }, f)).toThrow();
     expect(() => updateSettings({ effort: "ultra" }, f)).toThrow();
     expect(loadSettings(f).mode).toBe("full"); // a rejected patch changes nothing
+  });
+
+  test("the pickup reaction: the profile's until set here; false turns it off, null hands it back", () => {
+    const f = join(tmp(), "s.json");
+    expect(pickupEmoji(loadSettings(f), "claude-logo-icon")).toBe("claude-logo-icon");
+    updateSettings({ pickupReaction: " :eyes: " }, f);
+    expect(pickupEmoji(loadSettings(f), "claude-logo-icon")).toBe("eyes");
+    updateSettings({ pickupReaction: false }, f);
+    expect(pickupEmoji(loadSettings(f), "claude-logo-icon")).toBeNull();
+    expect(() => updateSettings({ pickupReaction: "two words" }, f)).toThrow();
+    updateSettings({ pickupReaction: null }, f);
+    expect(pickupEmoji(loadSettings(f), "claude-logo-icon")).toBe("claude-logo-icon");
+    expect(pickupEmoji(loadSettings(f), null)).toBeNull();
   });
 
   test("realtime is opt-in; poll interval is 1–60 minutes and null clears it", async () => {
