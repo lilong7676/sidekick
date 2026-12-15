@@ -1,0 +1,74 @@
+// The pickup reaction (profile slack.pickupReaction): an emoji on a message the moment a session takes
+// it up, so whoever wrote it knows it is being worked on before the reply comes. A desktop session takes
+// a message through `sidekick wait` (desk.ts, delivered_at); sidekick's own task when its run starts.
+// The daemon reacts, as me, on its next pass: like every other write to Slack, never the agent.
+
+import type { Database } from "bun:sqlite";
+import { getMeta, setMeta, type EventRow } from "./db.ts";
+import { INBOX } from "./desk.ts";
+import { isClosing } from "./intake.ts";
+import { cachedMe, react } from "./slack.ts";
+import { log } from "./util.ts";
+
+/** A pickup older than this (the daemon was down) gets no reaction: by now it would only confuse. */
+export const PICKUP_WINDOW_MS = 10 * 60_000;
+/** The last reaction tried, for the doctor: `{ at, emoji, error? }`. */
+export const REACTION_META = "slack.reaction";
+
+/**
+ * Messages from someone else just taken up, not yet reacted to: by a desktop session (inbox or a
+ * claimed thread), or by a sidekick task now running. Their kinds are the ones that ask something of me.
+ */
+export function pickedUp(db: Database, me: string | null, now = Date.now()): EventRow[] {
+  const since = now - PICKUP_WINDOW_MS;
+  return db.prepare(`
+    SELECT e.* FROM events e LEFT JOIN tasks t ON t.id = e.task_id
+    WHERE e.source = 'slack' AND e.reacted_at IS NULL AND e.kind IN ('dm', 'mention', 'reply')
+      AND e.channel IS NOT NULL AND e.ts IS NOT NULL AND (e.user_id IS NULL OR e.user_id != ?)
+      AND ((e.delivered_at >= ? AND (e.delivered_to = ? OR e.delivered_to LIKE 'thread:%'))
+        OR (t.status = 'running' AND t.updated_at >= ?))
+    ORDER BY e.ts`).all(me ?? "", since, INBOX, since) as EventRow[];
+}
+
+/**
+ * Which of them to react to: one per conversation (a burst of three messages gets one emoji), the latest
+ * that is not just a closing word ("thanks", "ok"): nothing is left to work on after those.
+ */
+export function toReact(events: EventRow[]): EventRow[] {
+  const latest = new Map<string, EventRow>();
+  for (const ev of events) {
+    if (isClosing(ev.text)) continue;
+    // A top-level DM message is the DM's conversation; anywhere else a top-level message starts its own thread.
+    const key = `${ev.channel}:${ev.thread_ts ?? (ev.channel!.startsWith("D") ? "" : ev.ts)}`;
+    latest.set(key, ev); // in ts order: the last one wins
+  }
+  return [...latest.values()];
+}
+
+/** React to what was just taken up; each message is tried once, whatever comes of it. Returns how many went on. */
+export async function reactPickedUp(db: Database, emoji: string | null, reactFn = react, now = Date.now()): Promise<number> {
+  if (!emoji) return 0;
+  const events = pickedUp(db, cachedMe(db)?.userId ?? null, now);
+  if (!events.length) return 0;
+  const mark = db.prepare("UPDATE events SET reacted_at = ? WHERE id = ?");
+  db.transaction(() => { for (const ev of events) mark.run(now, ev.id); })();
+  let n = 0;
+  for (const ev of toReact(events)) {
+    try {
+      await reactFn(ev.channel!, ev.ts!, emoji);
+      setMeta(db, REACTION_META, JSON.stringify({ at: now, emoji }));
+      n += 1;
+    } catch (e) {
+      const error = String((e as Error).message ?? e).slice(0, 300);
+      setMeta(db, REACTION_META, JSON.stringify({ at: now, emoji, error }));
+      log(`pickup: :${emoji}: on ${ev.channel} ${ev.ts} failed: ${error}`);
+    }
+  }
+  return n;
+}
+
+/** The last reaction tried, as the doctor reports it. */
+export function lastReaction(db: Database): { at: number; emoji: string; error?: string } | null {
+  const v = getMeta(db, REACTION_META);
+  return v ? JSON.parse(v) : null;
+}

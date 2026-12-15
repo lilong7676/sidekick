@@ -10,6 +10,7 @@ import { claimedThreads, inboxWaiting } from "./desk.ts";
 import { isUnwritten, readPersona } from "./persona.ts";
 import { t } from "./i18n.ts";
 import type { SlackStatus } from "./realtime.ts";
+import { lastReaction } from "./pickup.ts";
 import { shellQuote } from "./runner.ts";
 import { loadSettings } from "./settings.ts";
 import pkg from "../package.json";
@@ -303,6 +304,22 @@ function ledgerCheck(db: Database | null): Body {
   return { status: "ok", detail: t(`${n} 个任务`, n === 1 ? "1 task" : `${n} tasks`) };
 }
 
+/** The last pickup reaction (pickup.ts): a failure is most often an emoji name this workspace lacks. */
+function reactionCheck(db: Database | null, emoji: string): Body {
+  const last = db ? lastReaction(db) : null;
+  if (!last) return { status: "ok", detail: t(`:${emoji}:，还没点过`, `:${emoji}:, not used yet`) };
+  const when = new Date(last.at).toTimeString().slice(0, 5);
+  if (!last.error) return { status: "ok", detail: t(`:${last.emoji}:，${when} 点过`, `:${last.emoji}:, last put on at ${when}`) };
+  return {
+    status: "warn",
+    detail: t(`${when} 点 :${last.emoji}: 失败：${last.error}`, `Putting :${last.emoji}: on at ${when} failed: ${last.error}`),
+    fix: t(
+      "看 profile.yaml 的 slack.pickupReaction 是不是这个 Slack 里有的表情名（不带冒号）；不想点就设成 null",
+      "Check that slack.pickupReaction in profile.yaml is an emoji name this Slack has (no colons); set it to null to turn it off",
+    ),
+  };
+}
+
 /** handler desktop: a session in the Claude desktop app has to be waiting on the inbox (desk.ts). */
 function deskCheck(db: Database | null, now: number): Body {
   if (!db) return { status: "fail", detail: t("打不开账本（profile 没加载）", "Cannot open the ledger (no profile loaded)") };
@@ -358,6 +375,7 @@ export async function runDoctor(input: DoctorInput): Promise<DoctorReport> {
       : []),
     ...(input.profile ? [check("persona", t("分身", "Persona"), () => personaCheck(input.profile!))] : []),
     ...(input.profile ? [check("ledger", t("账本", "Ledger"), () => ledgerCheck(input.db))] : []),
+    ...(slackOn && input.profile?.slack.pickupReaction ? [check("reaction", t("接手时的表情", "Pickup reaction"), () => reactionCheck(input.db, input.profile!.slack.pickupReaction!))] : []),
     ...(input.profile && settings.handler === "desktop" ? [check("desk", t("Claude 桌面 app 接 Slack", "Slack in the Claude desktop app"), () => deskCheck(input.db, now))] : []),
   ]);
   return { at: Date.now(), checks };

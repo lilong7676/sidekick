@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ANYONE, getTask, openDb, type EventRow } from "../src/db.ts";
 import {
-  beat, claim, CLAIM_TTL_MS, claimOf, DESK_QUIET_MS, INBOX, INBOX_ALIVE_MS, INBOX_GONE_MS, INBOX_STALE_MS, inboxBacklog, inboxHeld, poll, release, strandedInbox, take, threadKey, watchedThreads,
+  beat, claim, CLAIM_TTL_MS, claimOf, DESK_QUIET_MS, deskReply, dmTarget, INBOX, INBOX_ALIVE_MS, INBOX_GONE_MS, INBOX_STALE_MS, inboxBacklog, inboxHeld, poll, release, strandedInbox, take, threadKey, threadTarget, watchedThreads,
 } from "../src/desk.ts";
+import { AUTO_NOTE, processDecisions, SIGN_APPROVED, SIGN_AUTO } from "../src/approvals.ts";
+import type { ApprovalRow } from "../src/db.ts";
 import { intakeSlack, isClosing } from "../src/intake.ts";
 import { heard } from "../src/listener.ts";
 import { pickThreadMessages } from "../src/slack.ts";
@@ -334,5 +336,91 @@ describe("the inbox backlog the menu bar shows", () => {
     const taken = event(db, now, { kind: "mention", channel: "C2" });
     db.prepare("UPDATE events SET delivered_at = ?, delivered_to = 'inbox' WHERE id = ?").run(now, taken);
     expect(inboxBacklog(db, (ev) => ev.user_id === "U9", now)).toBe(1);
+  });
+});
+
+describe("a desktop session's reply in full mode", () => {
+  const sender = (log: string[]) => ({
+    sendDraft: () => {},
+    deleteDraft: () => {},
+    sendMessage: (c: string, ts: string | null, body: string, blocks?: unknown[]) =>
+      void log.push(`send ${c} ${ts} ${body}${blocks ? ` [${(blocks[0] as { elements: Array<{ text: string }> }).elements[0].text}]` : ""}`),
+    liveDrafts: () => null,
+    mineSince: () => null,
+  });
+  const link = (channel: string, ts: string, threadTs: string | null = null) => ({ url: "", channel, ts, threadTs });
+
+  test("goes in as a reply full mode approved: the daemon sends it signed, under a task named after the message", async () => {
+    const db = freshDb();
+    const now = Date.now();
+    const asked = event(db, now, { ts: "100.000002", thread_ts: "100.000001", text: "can you check?" });
+    const id = deskReply(db, threadTarget(link("C1", "100.000002", "100.000001")), "checked", now);
+    const a = db.prepare("SELECT * FROM approvals WHERE id = ?").get(id) as ApprovalRow;
+    expect([a.status, a.decision_note]).toEqual(["approved", AUTO_NOTE]);
+    const task = getTask(db, a.task_id)!;
+    expect(task.event_id).toBe(asked);
+    expect(task.title).toContain("can you check?");
+    expect(task.status).not.toBe("queued"); // nothing for an agent to run
+
+    const log: string[] = [];
+    await processDecisions(db, () => false, sender(log), undefined, { sign: true });
+    expect(log).toEqual([`send C1 100.000001 checked [${SIGN_AUTO}]`]);
+    expect(getTask(db, a.task_id)!.status).toBe("done");
+  });
+
+  test("a link goes to that message's thread, a DM root included, as its draft would", async () => {
+    const db = freshDb();
+    deskReply(db, threadTarget(link("D9", "300.000001")), "ok");
+    const log: string[] = [];
+    await processDecisions(db, () => false, sender(log), undefined, { sign: false });
+    expect(log).toEqual(["send D9 300.000001 ok"]);
+  });
+
+  test("--recipient-id is a DM's main view, named after the latest message there from someone else", async () => {
+    expect(dmTarget("C1")).toBeNull();
+    const db = freshDb();
+    const now = Date.now();
+    const asked = event(db, now, { kind: "dm", channel: "D9", text: "you there?" });
+    db.prepare(`INSERT INTO events (source, kind, dedupe_key, channel, ts, thread_ts, user_id, text, received_at)
+      VALUES ('slack', 'mine', 'mine1', 'D9', '9999999999.000001', NULL, 'UME', 'on it', 0)`).run();
+    const id = deskReply(db, dmTarget("D9")!, "yes", now);
+    const a = db.prepare("SELECT * FROM approvals WHERE id = ?").get(id) as ApprovalRow;
+    expect(getTask(db, a.task_id)!.event_id).toBe(asked);
+    const log: string[] = [];
+    await processDecisions(db, () => false, sender(log), undefined, { sign: false });
+    expect(log).toEqual(["send D9 null yes"]);
+  });
+
+  test("a draft I approved in the session goes out signed as approved, and the draft is removed", async () => {
+    const db = freshDb();
+    const id = deskReply(db, { channel: "C1", threadTs: "100.000001", about: null }, "fixed", Date.now(), { approved: true, draftId: "Dr1" });
+    const a = db.prepare("SELECT * FROM approvals WHERE id = ?").get(id) as ApprovalRow;
+    expect([a.status, a.decision_note]).toEqual(["approved", null]);
+    const log: string[] = [];
+    await processDecisions(db, () => false, { ...sender(log), deleteDraft: (d: string) => void log.push(`delete-draft ${d}`) }, undefined, { sign: true });
+    expect(log).toEqual(["delete-draft Dr1", `send C1 100.000001 fixed [${SIGN_APPROVED}]`]);
+  });
+
+  test("with signing off the approved draft itself is sent; if I sent it from Slack meanwhile, nothing goes twice", async () => {
+    const plain = freshDb();
+    deskReply(plain, { channel: "C1", threadTs: "100.000001", about: null }, "fixed", Date.now(), { approved: true, draftId: "Dr1" });
+    const a: string[] = [];
+    await processDecisions(plain, () => false, { ...sender(a), sendDraft: (d: string) => void a.push(`send-draft ${d}`) }, undefined, { sign: false });
+    expect(a).toEqual(["send-draft Dr1"]);
+
+    const mine = freshDb();
+    const id = deskReply(mine, { channel: "C1", threadTs: "100.000001", about: null }, "fixed", Date.now() - 5_000, { approved: true, draftId: "Dr1" });
+    const b: string[] = [];
+    await processDecisions(mine, () => false, { ...sender(b), liveDrafts: () => new Set<string>(), mineSince: () => "fixed" }, undefined, { sign: true });
+    expect(b).toEqual([]);
+    expect((mine.prepare("SELECT status FROM approvals WHERE id = ?").get(id) as { status: string }).status).not.toBe("approved");
+  });
+
+  test("a message the ledger never saw still gets its reply, under a generic title", () => {
+    const db = freshDb();
+    const id = deskReply(db, threadTarget(link("C7", "400.000001")), "ok");
+    const a = db.prepare("SELECT * FROM approvals WHERE id = ?").get(id) as ApprovalRow;
+    expect(getTask(db, a.task_id)!.event_id).toBeNull();
+    expect(getTask(db, a.task_id)!.kind).toBe("mention");
   });
 });

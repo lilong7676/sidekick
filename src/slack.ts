@@ -461,6 +461,13 @@ export async function liveDraftIds(): Promise<Set<string> | null> {
   return drafts.length >= DRAFT_LIST_LIMIT ? null : new Set(drafts.map((d) => d.draft_id));
 }
 
+/** One of my unsent drafts as Slack holds it now (edits I made in the composer included), or null if it is gone. */
+export async function draftById(id: string): Promise<{ channel: string; threadTs: string | null; text: string } | null> {
+  const r = await slackJson<{ drafts?: Array<{ draft_id: string; channel_id: string; thread_ts?: string; text?: string }> }>(["messages", "list-drafts", "--limit", String(DRAFT_LIST_LIMIT)]);
+  const d = (r.drafts ?? []).find((x) => x.draft_id === id);
+  return d ? { channel: d.channel_id, threadTs: d.thread_ts ?? null, text: d.text ?? "" } : null;
+}
+
 /** The first message I posted in this conversation (or thread) after `sinceSec`, or null if none. */
 export async function myMessageSince(db: Database, channel: string, threadTs: string | null, sinceSec: number): Promise<string | null> {
   const me = await whoami(db);
@@ -495,6 +502,16 @@ export async function deleteDraft(draftId: string): Promise<void> {
     const msg = `${err.stdout ?? ""}${err.stderr ?? ""}${err.message}`;
     // Already sent or deleted from Slack by hand is fine; anything else must surface.
     if (!/not_found|draft_delete_invalid|no such draft|already/i.test(msg)) throw new Error(`delete-draft ${draftId} failed: ${msg.slice(0, 300)}`);
+  }
+}
+
+/** React as me: the pickup reaction (pickup.ts), never on the agent's behalf. Reacting twice is fine. */
+export async function react(channel: string, ts: string, emoji: string): Promise<void> {
+  try {
+    await slack(["messages", "react", "--channel-id", channel, "--timestamp", ts, "--emoji", emoji, "--json"]);
+  } catch (e) {
+    const err = e as SlackCliError;
+    if (!/already_reacted/.test(`${err.stdout ?? ""}${err.stderr ?? ""}${err.message}`)) throw e;
   }
 }
 

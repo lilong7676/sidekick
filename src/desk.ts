@@ -16,12 +16,23 @@
 //                     every claimed thread (slack.ts collectWatched) to see those replies. Repeat it to
 //                     claim several threads in one wait: one process per session, not per thread.
 //
+//   reply             a session hands over its reply (`sidekick reply`), aimed like its Slack draft would be
+//                     (a message's thread, or a DM's main view): in full mode the daemon sends it,
+//                     like a reply sidekick's own agent proposed; in approve-first mode nothing is sent and
+//                     the session drafts it for me as before. Once I approve a draft in the session,
+//                     `--approved --draft-id` hands that draft over the same way, so it goes out signed
+//                     like a reply I approved in the panel. See deskReply.
+//
 // A waiter renews a heartbeat while it waits. A thread stays claimed for CLAIM_TTL_MS after the last
 // one, so its session can work between two waits; a wait that is killed (session archived, background
 // task stopped) gives its claims up at once.
 
 import type { Database } from "bun:sqlite";
+import { AUTO_NOTE } from "./approvals.ts";
 import { ANYONE, type EventRow, type WaiterRow } from "./db.ts";
+import { t } from "./i18n.ts";
+import type { SlackLink } from "./slack.ts";
+import { clip, hash, newId } from "./util.ts";
 
 export const INBOX = "inbox";
 /** A thread stays its session's this long after the last heartbeat. */
@@ -219,4 +230,48 @@ export function inboxBacklog(db: Database, skip: (ev: EventRow) => boolean, now 
 export function strandedInbox(db: Database, skip: (ev: EventRow) => boolean, now = Date.now()): number {
   if (inboxWaiting(db, now)) return 0;
   return pending(db, INBOX, now).filter((ev) => !skip(ev) && now - ev.received_at >= INBOX_STALE_MS).length;
+}
+
+/** How long `sidekick reply` waits for the daemon to send: it acts on decisions every 15 s (daemon TICK_MS). */
+export const REPLY_WAIT_MS = 60_000;
+
+/** Where a desktop session's reply goes, and the message it answers (its ts) when it names one. */
+export interface DeskTarget { channel: string; threadTs: string | null; about: string | null }
+
+/** `--permalink`: in that message's thread, where `slackcli messages draft --permalink` drafts it. */
+export function threadTarget(link: SlackLink): DeskTarget {
+  return { channel: link.channel, threadTs: link.threadTs ?? link.ts, about: link.ts };
+}
+
+/** `--recipient-id <DM id>`: the DM's main view, where `slackcli messages draft --recipient-id` drafts it. DMs only. */
+export function dmTarget(channel: string): DeskTarget | null {
+  return /^D[A-Z0-9]+$/.test(channel) ? { channel, threadTs: null, about: null } : null;
+}
+
+/**
+ * A desktop session's reply, handed to the daemon as an approval already decided (`sidekick reply`; the
+ * caller checks the mode). The session never sends: the daemon sends it like any approved reply
+ * (approvals.ts processDecisions). Full mode (`approved` false): signed as unseen, and a copy to me.
+ * A draft I approved in the session (`approved`, with its `draftId`): signed as approved, the draft
+ * removed; not sent at all if I sent it from Slack myself meanwhile. A task row carries it so the panel
+ * and the copy can name it, tied to the message it answers when the ledger has that message, else to
+ * the latest one from someone else where the reply goes. Returns the approval's id.
+ */
+export function deskReply(db: Database, target: DeskTarget, text: string, now = Date.now(), o: { approved?: boolean; draftId?: string } = {}): string {
+  const others = "source = 'slack' AND channel = ? AND kind != 'mine'";
+  const ev = ((target.about && db.prepare(`SELECT * FROM events WHERE ${others} AND ts = ?`).get(target.channel, target.about))
+    || (target.threadTs
+      ? db.prepare(`SELECT * FROM events WHERE ${others} AND (ts = ? OR thread_ts = ?) ORDER BY ts DESC LIMIT 1`).get(target.channel, target.threadTs, target.threadTs)
+      : db.prepare(`SELECT * FROM events WHERE ${others} AND thread_ts IS NULL ORDER BY ts DESC LIMIT 1`).get(target.channel))
+    || null) as EventRow | null;
+  const taskId = newId("t");
+  const title = ev ? `${ev.user_name ?? "?"}${t("：", ": ")}${clip(ev.text, 60).replace(/\s+/g, " ")}` : t("桌面会话的回复", "A desktop session's reply");
+  db.prepare("INSERT INTO tasks (id, source, kind, title, status, event_id, created_at, updated_at) VALUES (?, 'slack', ?, ?, 'needs_approval', ?, ?, ?)")
+    .run(taskId, ev?.kind ?? (target.channel.startsWith("D") ? "dm" : "mention"), title, ev?.id ?? null, now, now);
+  const id = newId("a");
+  db.prepare(`INSERT INTO approvals (id, task_id, run_id, kind, key, payload, created_at, status, decision_note, decided_at)
+              VALUES (?, ?, NULL, 'outbound', ?, ?, ?, 'approved', ?, ?)`)
+    .run(id, taskId, hash({ kind: "slack.reply", body: text }), JSON.stringify({ kind: "slack.reply", channel: target.channel, threadTs: target.threadTs, text, reason: "desktop session", draftId: o.draftId ?? null }),
+      now, o.approved ? null : AUTO_NOTE, now);
+  return id;
 }

@@ -12,13 +12,13 @@ import { runGuard } from "./guard.ts";
 import { serveMcp } from "./mcp.ts";
 import { addManualTask, cancel, deleteTask, handback, takeover } from "./queries.ts";
 import { shellQuote } from "./runner.ts";
-import { cachedMe, collectSlack, parsePermalink, permalink } from "./slack.ts";
+import { cachedMe, collectSlack, draftById, parsePermalink, permalink } from "./slack.ts";
 import { inboxSkip, intakeSlack, isClosing } from "./intake.ts";
-import { claim, CLAIM_LOOKBACK_SEC, INBOX, INBOX_MAX_CONVERSATIONS, poll, type Poll, release, threadKey, WAIT_POLL_MS } from "./desk.ts";
+import { claim, CLAIM_LOOKBACK_SEC, deskReply, type DeskTarget, dmTarget, INBOX, INBOX_MAX_CONVERSATIONS, poll, type Poll, release, REPLY_WAIT_MS, threadKey, threadTarget, WAIT_POLL_MS } from "./desk.ts";
 import { startTaskRun } from "./handle.ts";
 import { clip, log, setLogDir, VERSION } from "./util.ts";
 import { setLang, t } from "./i18n.ts";
-import { loadSettings, uiLang } from "./settings.ts";
+import { effectiveMode, loadSettings, uiLang } from "./settings.ts";
 
 const argv = process.argv.slice(2);
 const cmd = argv[0];
@@ -65,6 +65,8 @@ const help = () => t(`sidekick — 本机的 agent 调度器
   sidekick wait --inbox               Claude 桌面 app 的会话在后台跑它：等到没人认领的私信 / @你（设置 → 谁来处理 Slack 选桌面 app 时），每条一行 JSON
   sidekick wait --thread <链接> [--thread <链接> …] [--all-replies]   认领这些 thread 并等它们的私信、@你和回你的话（你最近连发的几条里 @ 过或回复过的人接着回；你发起的 thread 谁回都算）；一个会话盯几个 thread 就写几个 --thread，只占一个进程；--all-replies：所有回复；被停掉就放开
   sidekick release --thread <链接>     放开 thread：之后的消息回到 inbox 或 sidekick
+  sidekick reply --permalink <链接> --text-file <文件>   桌面会话交回复，回到那条消息的 thread（私信主界面用 --recipient-id <私信 id>）：全托管时由 daemon 发出（带署名，私信你一份），退出 0；半托管不发，退出 2，照常起草等你确认
+  sidekick reply --approved --draft-id <草稿 id>   你在桌面会话里批准了草稿：由 daemon 发出，带「approved by me」署名（关了署名就原样发草稿），不看托管模式
   sidekick doctor                      体检：每一项不通过都给出修法（菜单栏面板 → 设置 → 诊断 是同一套）
   sidekick --version                   版本号
   全局：--profile <名字>`, `sidekick — a local agent dispatcher
@@ -85,6 +87,8 @@ const help = () => t(`sidekick — 本机的 agent 调度器
   sidekick wait --inbox               Run in the background by a Claude desktop app session: waits for DMs / @-mentions nobody claimed (when Settings → Who handles Slack is the desktop app), one JSON line each
   sidekick wait --thread <link> [--thread <link> …] [--all-replies]   Claim these threads and wait for their DMs, @-mentions and replies to you (from people your latest messages in a row @-ed or answered; anyone, in a thread you started); a session watching several threads repeats --thread and runs one process; --all-replies: every reply; stopped, it lets go
   sidekick release --thread <link>     Let go of a thread: its messages go back to the inbox or sidekick
+  sidekick reply --permalink <link> --text-file <file>   A desktop session hands over a reply, in that message's thread (a DM's main view: --recipient-id <DM id>): in Full auto the daemon sends it (signed, with a copy DMed to you), exit 0; in Approve first nothing is sent, exit 2, and the session drafts it for you as before
+  sidekick reply --approved --draft-id <draft id>   You approved the draft in the desktop session: the daemon sends it, signed "approved by me" (the draft as is when signing is off), whatever the mode
   sidekick doctor                      Diagnostics: every failing check says how to fix it (same as menu bar panel → Settings → Diagnostics)
   sidekick --version                   Version
   Global: --profile <name>`);
@@ -257,6 +261,9 @@ async function main(): Promise<void> {
       return;
     }
 
+    case "reply":
+      return replyFromDesk();
+
     case "doctor": {
       let profile: Profile | null = null;
       let profileError: string | undefined;
@@ -390,3 +397,82 @@ main().catch((e) => {
   console.error(String((e as Error).message ?? e));
   process.exit(1);
 });
+
+/**
+ * `sidekick reply`: a Claude desktop session hands over its reply to a Slack message (desk.ts deskReply),
+ * aimed like its draft: `--permalink` in that message's thread, `--recipient-id` in a DM's main view.
+ * Full mode: the daemon sends it on its next pass and this waits to say how it went (exit 0 sent, 1 not).
+ * Approve first: nothing is sent or recorded (exit 2); the session drafts the reply and waits for me.
+ * `--approved --draft-id`: I approved that draft in the session; it goes as Slack holds it now, in any mode.
+ */
+async function replyFromDesk(): Promise<void> {
+  const approved = has("approved");
+  const draftId = flag("draft-id");
+  let target: DeskTarget | null;
+  let text: string;
+  if (approved) {
+    if (!draftId) throw new Error(t("用法：sidekick reply --approved --draft-id <草稿 id>", "Usage: sidekick reply --approved --draft-id <draft id>"));
+    const draft = await draftById(draftId);
+    if (!draft) {
+      console.error(t(
+        "草稿已经不在 Slack 里：可能已经在 Slack 里发出或删掉了。回读一次 thread：发出了就不用再发；没发出就重新起草。",
+        "The draft is no longer in Slack: it may have been sent or deleted there. Read the thread again: if it went out, nothing more to send; if not, draft it again.",
+      ));
+      process.exitCode = 1;
+      return;
+    }
+    target = { channel: draft.channel, threadTs: draft.threadTs, about: null };
+    text = draft.text.trim();
+  } else {
+    const link = parsePermalink(flag("permalink") ?? "");
+    const dm = flag("recipient-id");
+    target = link ? threadTarget(link) : dm ? dmTarget(dm) : null;
+    const file = flag("text-file");
+    if (!target || !file) {
+      throw new Error(t(
+        "用法：sidekick reply (--permalink <Slack 链接> | --recipient-id <私信 id，D 开头>) --text-file <文件>，或 sidekick reply --approved --draft-id <草稿 id>",
+        "Usage: sidekick reply (--permalink <Slack link> | --recipient-id <DM id, starting with D>) --text-file <file>, or sidekick reply --approved --draft-id <draft id>",
+      ));
+    }
+    text = readFileSync(file, "utf8").trim();
+  }
+  if (!text) throw new Error(t("回复是空的", "The reply is empty"));
+  if (!approved && effectiveMode(loadSettings()).mode !== "full") {
+    console.log(t("半托管：没有发。照常起草，等使用者确认后再发。", "Approve first: not sent. Draft the reply and send it once the user agrees."));
+    process.exitCode = 2;
+    return;
+  }
+  const { db } = ctx();
+  const id = deskReply(db, target, text, Date.now(), approved ? { approved, draftId } : {});
+  const state = () => db.prepare("SELECT status, result FROM approvals WHERE id = ?").get(id) as Pick<ApprovalRow, "status" | "result">;
+  /** Wait up to `ms` for the daemon to send or fail; true once it did and this has said so. */
+  const settled = async (ms: number): Promise<boolean> => {
+    for (const until = Date.now() + ms; Date.now() < until; await Bun.sleep(1_000)) {
+      const a = state();
+      if (a.status === "executed") {
+        console.log(approved ? t("已发出。", "Sent.") : t("全托管：已发出。", "Full auto: sent."));
+        return true;
+      }
+      if (a.status === "failed") {
+        console.error(t(`没发出去：${a.result}`, `Not sent: ${a.result}`));
+        process.exitCode = 1;
+        return true;
+      }
+    }
+    return false;
+  };
+  if (await settled(REPLY_WAIT_MS)) return;
+  // The daemon did not get to it (not running?): take it back, so it does not go out later, out of the blue.
+  const taken = db.prepare("UPDATE approvals SET status = 'denied', result = 'withdrawn: not sent in time' WHERE id = ? AND status = 'approved' AND result IS NULL").run(id).changes;
+  if (taken) {
+    db.prepare("UPDATE tasks SET status = 'closed', outcome = 'reply_withdrawn', updated_at = ? WHERE id = (SELECT task_id FROM approvals WHERE id = ?)").run(Date.now(), id);
+    console.error(t("daemon 一分钟内没有发出，已撤回，没有发。跑 sidekick doctor 看 daemon 在不在。", "The daemon did not send it within a minute; withdrawn, nothing was sent. Run sidekick doctor to see whether the daemon is running."));
+    if (approved) console.error(t("草稿还在 Slack 的输入框里，可以在 Slack 里自己发。", "The draft is still in the Slack composer; it can be sent from Slack by hand."));
+    process.exitCode = 1;
+    return;
+  }
+  // It was being sent as time ran out.
+  if (await settled(30_000)) return;
+  console.error(t("不确定发没发出去：daemon 还在发。去 thread 里看一眼。", "Not sure it went out: the daemon is still sending it. Look in the thread."));
+  process.exitCode = 1;
+}

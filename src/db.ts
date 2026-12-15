@@ -37,6 +37,8 @@ export interface EventRow {
    * (slack.ts pickThreadMessages).
    */
   addressed: string | null;
+  /** When the pickup reaction was tried on it (pickup.ts), whether or not it went through. */
+  reacted_at: number | null;
 }
 
 /** In `addressed`: my message opens the thread (alone or with the ones I sent right after it), so any reply answers me. */
@@ -219,6 +221,7 @@ export function openDb(stateDir: string): Database {
   if (!eventColumns.includes("delivered_at")) db.exec("ALTER TABLE events ADD COLUMN delivered_at INTEGER");
   if (!eventColumns.includes("delivered_to")) db.exec("ALTER TABLE events ADD COLUMN delivered_to TEXT");
   if (!eventColumns.includes("addressed")) db.exec("ALTER TABLE events ADD COLUMN addressed TEXT");
+  if (!eventColumns.includes("reacted_at")) db.exec("ALTER TABLE events ADD COLUMN reacted_at INTEGER");
   // Columns added after the first release: CREATE TABLE IF NOT EXISTS leaves an older ledger without them.
   const taskColumns = (db.prepare("PRAGMA table_info(tasks)").all() as Array<{ name: string }>).map((c) => c.name);
   for (const col of ["handed_off_at", "not_before", "muted_at"]) {
