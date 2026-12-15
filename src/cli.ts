@@ -14,7 +14,7 @@ import { addManualTask, cancel, deleteTask, handback, takeover } from "./queries
 import { shellQuote } from "./runner.ts";
 import { cachedMe, collectSlack, draftById, parsePermalink, permalink } from "./slack.ts";
 import { inboxSkip, intakeSlack, isClosing } from "./intake.ts";
-import { claim, CLAIM_LOOKBACK_SEC, deskReply, type DeskTarget, dmTarget, INBOX, INBOX_MAX_CONVERSATIONS, poll, type Poll, release, REPLY_WAIT_MS, threadKey, threadTarget, WAIT_POLL_MS } from "./desk.ts";
+import { claim, CLAIM_LOOKBACK_SEC, deskGuide, deskReply, type DeskTarget, dmTarget, INBOX, INBOX_MAX_CONVERSATIONS, poll, type Poll, release, REPLY_WAIT_MS, threadKey, threadTarget, WAIT_POLL_MS } from "./desk.ts";
 import { startTaskRun } from "./handle.ts";
 import { clip, log, setLogDir, VERSION } from "./util.ts";
 import { setLang, t } from "./i18n.ts";
@@ -67,6 +67,7 @@ const help = () => t(`sidekick — 本机的 agent 调度器
   sidekick release --thread <链接>     放开 thread：之后的消息回到 inbox 或 sidekick
   sidekick reply --permalink <链接> --text-file <文件>   桌面会话交回复，回到那条消息的 thread（私信主界面用 --recipient-id <私信 id>）：全托管时由 daemon 发出（带署名，私信你一份），退出 0；半托管不发，退出 2，照常起草等你确认
   sidekick reply --approved --draft-id <草稿 id>   你在桌面会话里批准了草稿：由 daemon 发出，带「approved by me」署名（关了署名就原样发草稿），不看托管模式
+  sidekick desk-guide                  Claude 桌面 app 的会话怎么用上面这几条命令（工作区的 skill slack-desk 让会话先跑它）
   sidekick doctor                      体检：每一项不通过都给出修法（菜单栏面板 → 设置 → 诊断 是同一套）
   sidekick --version                   版本号
   全局：--profile <名字>`, `sidekick — a local agent dispatcher
@@ -89,6 +90,7 @@ const help = () => t(`sidekick — 本机的 agent 调度器
   sidekick release --thread <link>     Let go of a thread: its messages go back to the inbox or sidekick
   sidekick reply --permalink <link> --text-file <file>   A desktop session hands over a reply, in that message's thread (a DM's main view: --recipient-id <DM id>): in Full auto the daemon sends it (signed, with a copy DMed to you), exit 0; in Approve first nothing is sent, exit 2, and the session drafts it for you as before
   sidekick reply --approved --draft-id <draft id>   You approved the draft in the desktop session: the daemon sends it, signed "approved by me" (the draft as is when signing is off), whatever the mode
+  sidekick desk-guide                  How a Claude desktop app session uses the commands above (the workspace's skill slack-desk has the session run it first)
   sidekick doctor                      Diagnostics: every failing check says how to fix it (same as menu bar panel → Settings → Diagnostics)
   sidekick --version                   Version
   Global: --profile <name>`);
@@ -263,6 +265,9 @@ async function main(): Promise<void> {
 
     case "reply":
       return replyFromDesk();
+
+    case "desk-guide":
+      return void process.stdout.write(deskGuide());
 
     case "doctor": {
       let profile: Profile | null = null;

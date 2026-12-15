@@ -1,5 +1,6 @@
 // First run, and switching workspaces: point sidekick at a folder. A folder without a profile gets
-// one from the templates (profile, Slack skill, persona), so a colleague who just installed
+// one from the templates (profile, Slack skill, persona, and the skill for desktop sessions, which
+// Claude Code finds in the folder's .claude/skills), so a colleague who just installed
 // Sidekick.app picks a folder in the panel and is running, with nothing to write by hand.
 
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
@@ -10,12 +11,14 @@ import { PERSONA_TEMPLATE } from "./persona.ts";
 import { setWorkspaceRoot } from "./settings.ts";
 import profileTemplate from "../templates/profile.yaml" with { type: "text" };
 import slackTemplate from "../templates/slack.md" with { type: "text" };
+import deskSkillTemplate from "../templates/slack-desk.md" with { type: "text" };
 import { expandHome, HOME } from "./util.ts";
 
 const TEMPLATES: Array<[string, string]> = [
   ["sidekick/profile.yaml", profileTemplate],
   ["sidekick/slack.md", slackTemplate],
   ["sidekick/me.md", PERSONA_TEMPLATE],
+  [".claude/skills/slack-desk/SKILL.md", deskSkillTemplate],
 ];
 
 /** What the panel suggests on first run. */

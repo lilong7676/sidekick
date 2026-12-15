@@ -42,6 +42,7 @@ profiles:
   sidekick/profile.yaml   事件源参数、路由表、授权策略
   sidekick/me.md          分身（默认路径，profile 的 persona 可以改成别的文件）
   skills/               已有的 skill（slack-inbox、ticket-closed-loop……）
+  .claude/skills/slack-desk/  桌面 app 会话的 skill：只写使用者的规则，用法跑 sidekick desk-guide
   CLAUDE.md             已有：准则、授权边界
   .state/sidekick/        账本和日志（.state/ 已在 .gitignore 里）
 ```
@@ -204,6 +205,8 @@ emoji 选一个工作区里很少有人用的，最好是自定义的。Slack �
   - 我在会话里批准草稿后，会话用 `sidekick reply --approved --draft-id <草稿 id>` 交出去，不看托管模式。它读草稿在 Slack 里的当前内容（我在输入框里改过的也算），daemon 照面板批准的回复发：开着署名就删掉草稿、发带「Drafted by sidekick · approved by me」的版本，关着就原样发草稿；草稿要是已经被我在 Slack 里发掉，就不再发。这样桌面和面板批准的回复署名一致（2026-12-15，使用者提出，会话 1f5172e6）。
   - 要我拍板的候选回复不走这里，一律等我挑。
   - 这样「对外动作只由 daemon 执行」不变，桌面会话的权限规则也只需放行这一条命令。
+- **用法跟着 Sidekick 走，规则留在工作区**（2026-12-15，使用者提出，会话 1f5172e6）。桌面会话的用法（inbox、待命会话、thread 会话怎么挂等待、怎么交回复）在 `templates/desk.md`，打进二进制，`sidekick desk-guide` 打印，命令换成本机的完整路径。工作区的 skill `slack-desk` 只写使用者的规则（决策口径、红线、inbox 直接处理哪些对话、待命池大小），开头让会话先跑 `desk-guide`。这样命令的用法一改，换个版本会话就跟上，不用再去工作区改 skill；仓库也是公开的，个人规则不进来。
+  - 新工作区 setup 时生成 `.claude/skills/slack-desk/SKILL.md` 骨架（`templates/slack-desk.md`），会话开在工作区里，Claude Code 就能找到它。已有的工作区不动，skill 放在用户级目录也行。
 - **切回 sidekick 时**，没交出去的消息由 intake 照常建成任务。
 - **接手时点表情**（2026-12-15，使用者提出，会话 1f5172e6；`pickup.ts`）。agent 处理要一会儿，对方不知道有人在看。消息一被接手，daemon 就以我的名义给它点一个表情。表情名在 profile 的 `slack.pickupReaction`（默认 `eyes`，工作区自建的表情也行，`null` 关掉）；设置 → 回复方式 → 接手时点表情 可以覆盖它，改完即时生效。
   - 只点私信我和 @我 的消息。认领的 thread 里没 @我 的回复不点：那可能是在跟别人说话，点了就像我揽下了不归我的事（2026-12-15，使用者指出，会话 1f5172e6）。

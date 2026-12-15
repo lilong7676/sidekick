@@ -23,6 +23,10 @@
 //                     `--approved --draft-id` hands that draft over the same way, so it goes out signed
 //                     like a reply I approved in the panel. See deskReply.
 //
+//   desk-guide        how a desktop session uses all this (templates/desk.md), printed with this machine's
+//                     paths. The workspace's skill slack-desk holds only my rules and has the session run
+//                     it first, so a change to these commands reaches the sessions with the next version.
+//
 // A waiter renews a heartbeat while it waits. A thread stays claimed for CLAIM_TTL_MS after the last
 // one, so its session can work between two waits; a wait that is killed (session archived, background
 // task stopped) gives its claims up at once.
@@ -32,7 +36,9 @@ import { AUTO_NOTE } from "./approvals.ts";
 import { ANYONE, type EventRow, type WaiterRow } from "./db.ts";
 import { t } from "./i18n.ts";
 import type { SlackLink } from "./slack.ts";
-import { clip, hash, newId } from "./util.ts";
+import { shellQuote } from "./runner.ts";
+import { clip, hash, newId, SELF, SLACKCLI } from "./util.ts";
+import guide from "../templates/desk.md" with { type: "text" };
 
 export const INBOX = "inbox";
 /** A thread stays its session's this long after the last heartbeat. */
@@ -274,4 +280,9 @@ export function deskReply(db: Database, target: DeskTarget, text: string, now = 
     .run(id, taskId, hash({ kind: "slack.reply", body: text }), JSON.stringify({ kind: "slack.reply", channel: target.channel, threadTs: target.threadTs, text, reason: "desktop session", draftId: o.draftId ?? null }),
       now, o.approved ? null : AUTO_NOTE, now);
   return id;
+}
+
+/** `sidekick desk-guide`: the desktop sessions' how-to, with the commands as this machine runs them. */
+export function deskGuide(): string {
+  return guide.replaceAll("{{sidekick}}", SELF.map(shellQuote).join(" ")).replaceAll("{{slackcli}}", shellQuote(SLACKCLI));
 }
