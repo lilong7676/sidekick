@@ -12,7 +12,8 @@ const tmp = () => mkdtempSync(join(tmpdir(), "sidekick-setup-"));
 describe("workspace setup", () => {
   test("an empty folder gets a profile, a Slack skill and a persona that load as they are", () => {
     const root = tmp();
-    expect(scaffoldWorkspace(root)).toEqual(["sidekick/profile.yaml", "sidekick/slack.md", "sidekick/me.md"]);
+    expect(scaffoldWorkspace(root)).toEqual(["sidekick/profile.yaml", "sidekick/slack.md", "sidekick/me.md", ".claude/skills/slack-desk/SKILL.md"]);
+    expect(readFileSync(join(root, ".claude/skills/slack-desk/SKILL.md"), "utf8")).toMatch(/^---\nname: slack-desk\n[\s\S]*sidekick desk-guide/);
     const p = loadProfile("work", root);
     expect(p.agent.skill).toBe("sidekick/slack.md");
     expect(p.persona).toEqual(["sidekick/me.md"]);
@@ -23,7 +24,7 @@ describe("workspace setup", () => {
     const root = tmp();
     mkdirSync(join(root, "sidekick"));
     writeFileSync(join(root, "sidekick/me.md"), "我自己写的");
-    expect(scaffoldWorkspace(root)).toEqual(["sidekick/profile.yaml", "sidekick/slack.md"]);
+    expect(scaffoldWorkspace(root)).toEqual(["sidekick/profile.yaml", "sidekick/slack.md", ".claude/skills/slack-desk/SKILL.md"]);
     expect(readFileSync(join(root, "sidekick/me.md"), "utf8")).toBe("我自己写的");
     expect(scaffoldWorkspace(root)).toEqual([]);
   });
@@ -36,7 +37,7 @@ describe("workspace setup", () => {
     expect(() => useWorkspace(join(dir, "file"), cfg)).toThrow(/不是文件夹/);
     const r = useWorkspace(join(dir, "new-ws/"), cfg);
     expect(r.root).toBe(join(dir, "new-ws"));
-    expect(r.created.length).toBe(3);
+    expect(r.created.length).toBe(4);
     expect(readFileSync(cfg, "utf8")).toContain(join(dir, "new-ws"));
   });
 });

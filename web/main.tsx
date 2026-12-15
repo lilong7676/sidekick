@@ -1155,7 +1155,7 @@ function Settings({ state, focus, onBack, onLangChanged }: { state: State | null
           label={t("处理方", "Handled by")}
           hint={s.handler === "sidekick"
             ? t("sidekick 自己处理：每条私信 / @你 交给一个后台会话，起草回复等你在这里批。", "sidekick itself: each DM / @-mention goes to a background session, and its reply waits for your approval here.")
-            : t("Claude 桌面 app：sidekick 只收消息，桌面 app 里的 Slack inbox 会话用 sidekick wait --inbox 接，每个对话开一个会话处理。这里不再出审批卡。", "The Claude desktop app: sidekick only collects; a Slack inbox session in the desktop app takes messages with sidekick wait --inbox and opens a session per conversation. No approval cards here.")}
+            : t("Claude 桌面 app：sidekick 只收消息，桌面 app 里的 Slack inbox 会话用 sidekick wait --inbox 接，每个对话开一个会话处理。在桌面 app 里对工作区开一个会话，说「开 Slack inbox」就开始（照工作区的 skill slack-desk）。这里不再出审批卡。", "The Claude desktop app: sidekick only collects; a Slack inbox session in the desktop app takes messages with sidekick wait --inbox and opens a session per conversation. Start a session on the workspace in the desktop app and say \"开 Slack inbox\" (the workspace's skill slack-desk takes it from there). No approval cards here.")}
         >
           <select value={s.handler} disabled={busy} onChange={(e) => save("handler", { handler: (e.target as HTMLSelectElement).value }, t("已保存，下一轮采集生效。", "Saved: it takes effect from the next collect."))}>
             <option value="sidekick">sidekick</option>

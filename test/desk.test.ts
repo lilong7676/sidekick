@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ANYONE, getTask, openDb, type EventRow } from "../src/db.ts";
 import {
+  deskGuide,
   beat, claim, CLAIM_TTL_MS, claimOf, DESK_QUIET_MS, deskReply, dmTarget, INBOX, INBOX_ALIVE_MS, INBOX_GONE_MS, INBOX_STALE_MS, inboxBacklog, inboxHeld, poll, release, strandedInbox, take, threadKey, threadTarget, watchedThreads,
 } from "../src/desk.ts";
 import { AUTO_NOTE, processDecisions, SIGN_APPROVED, SIGN_AUTO } from "../src/approvals.ts";
@@ -11,6 +12,7 @@ import type { ApprovalRow } from "../src/db.ts";
 import { intakeSlack, isClosing } from "../src/intake.ts";
 import { heard } from "../src/listener.ts";
 import { pickThreadMessages } from "../src/slack.ts";
+import { SELF, SLACKCLI } from "../src/util.ts";
 
 const freshDb = () => openDb(mkdtempSync(join(tmpdir(), "sidekick-desk-")));
 const RULES = { thread: null, dm: 2, skipUsers: [], skipChannels: [], workHours: null };
@@ -422,5 +424,15 @@ describe("a desktop session's reply in full mode", () => {
     const a = db.prepare("SELECT * FROM approvals WHERE id = ?").get(id) as ApprovalRow;
     expect(getTask(db, a.task_id)!.event_id).toBeNull();
     expect(getTask(db, a.task_id)!.kind).toBe("mention");
+  });
+});
+
+describe("desk-guide", () => {
+  test("prints the how-to with this machine's commands, and nothing of the user's", () => {
+    const g = deskGuide();
+    expect(g).not.toContain("{{");
+    expect(g).toContain(`${SELF.join(" ")} wait --inbox`);
+    expect(g).toContain(`${SLACKCLI} conversations read --permalink`);
+    expect(g).toContain("skill `slack-desk`");
   });
 });
