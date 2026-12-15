@@ -370,6 +370,13 @@ describe("a desktop session's reply in full mode", () => {
     expect(getTask(db, a.task_id)!.status).toBe("done");
   });
 
+  test("a full-auto reply keeps what it promised and the candidates not sent, for the copy", () => {
+    const db = freshDb();
+    const id = deskReply(db, threadTarget(link("C1", "100.000001")), "A", Date.now(), { notes: { commits: "马上改", alternatives: ["B"] } });
+    const p = JSON.parse((db.prepare("SELECT payload FROM approvals WHERE id = ?").get(id) as { payload: string }).payload);
+    expect([p.text, p.commits, p.alternatives]).toEqual(["A", "马上改", ["B"]]);
+  });
+
   test("a link goes to that message's thread, a DM root included, as its draft would", async () => {
     const db = freshDb();
     deskReply(db, threadTarget(link("D9", "300.000001")), "ok");

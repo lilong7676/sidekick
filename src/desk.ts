@@ -32,7 +32,7 @@
 // task stopped) gives its claims up at once.
 
 import type { Database } from "bun:sqlite";
-import { AUTO_NOTE } from "./approvals.ts";
+import { AUTO_NOTE, type ReplyNotes } from "./approvals.ts";
 import { ANYONE, type EventRow, type WaiterRow } from "./db.ts";
 import { t } from "./i18n.ts";
 import type { SlackLink } from "./slack.ts";
@@ -261,9 +261,10 @@ export function dmTarget(channel: string): DeskTarget | null {
  * A draft I approved in the session (`approved`, with its `draftId`): signed as approved, the draft
  * removed; not sent at all if I sent it from Slack myself meanwhile. A task row carries it so the panel
  * and the copy can name it, tied to the message it answers when the ledger has that message, else to
- * the latest one from someone else where the reply goes. Returns the approval's id.
+ * the latest one from someone else where the reply goes. `notes` (full mode): what it promised, what is
+ * on me, the candidates not sent, for the copy. Returns the approval's id.
  */
-export function deskReply(db: Database, target: DeskTarget, text: string, now = Date.now(), o: { approved?: boolean; draftId?: string } = {}): string {
+export function deskReply(db: Database, target: DeskTarget, text: string, now = Date.now(), o: { approved?: boolean; draftId?: string; notes?: ReplyNotes } = {}): string {
   const others = "source = 'slack' AND channel = ? AND kind != 'mine'";
   const ev = ((target.about && db.prepare(`SELECT * FROM events WHERE ${others} AND ts = ?`).get(target.channel, target.about))
     || (target.threadTs
@@ -277,7 +278,7 @@ export function deskReply(db: Database, target: DeskTarget, text: string, now = 
   const id = newId("a");
   db.prepare(`INSERT INTO approvals (id, task_id, run_id, kind, key, payload, created_at, status, decision_note, decided_at)
               VALUES (?, ?, NULL, 'outbound', ?, ?, ?, 'approved', ?, ?)`)
-    .run(id, taskId, hash({ kind: "slack.reply", body: text }), JSON.stringify({ kind: "slack.reply", channel: target.channel, threadTs: target.threadTs, text, reason: "desktop session", draftId: o.draftId ?? null }),
+    .run(id, taskId, hash({ kind: "slack.reply", body: text }), JSON.stringify({ kind: "slack.reply", channel: target.channel, threadTs: target.threadTs, text, reason: "desktop session", draftId: o.draftId ?? null, ...o.notes }),
       now, o.approved ? null : AUTO_NOTE, now);
   return id;
 }

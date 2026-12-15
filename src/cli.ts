@@ -3,7 +3,7 @@
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { decide } from "./approvals.ts";
+import { decide, replyNotes } from "./approvals.ts";
 import { loadProfiles, pickProfile, type Profile } from "./config.ts";
 import { getTask, OPEN_STATUSES, openDb, type ApprovalRow, type EventRow, type RunRow, type TaskRow } from "./db.ts";
 import { runDaemon, runSetup } from "./daemon.ts";
@@ -65,7 +65,7 @@ const help = () => t(`sidekick — 本机的 agent 调度器
   sidekick wait --inbox               Claude 桌面 app 的会话在后台跑它：等到没人认领的私信 / @你（设置 → 谁来处理 Slack 选桌面 app 时），每条一行 JSON
   sidekick wait --thread <链接> [--thread <链接> …] [--all-replies]   认领这些 thread 并等它们的私信、@你和回你的话（你最近连发的几条里 @ 过或回复过的人接着回；你发起的 thread 谁回都算）；一个会话盯几个 thread 就写几个 --thread，只占一个进程；--all-replies：所有回复；被停掉就放开
   sidekick release --thread <链接>     放开 thread：之后的消息回到 inbox 或 sidekick
-  sidekick reply --permalink <链接> --text-file <文件>   桌面会话交回复，回到那条消息的 thread（私信主界面用 --recipient-id <私信 id>）：全托管时由 daemon 发出（带署名，私信你一份），退出 0；半托管不发，退出 2，照常起草等你确认
+  sidekick reply --permalink <链接> --text-file <文件> [--commits <替你承诺了什么>] [--todo <要你本人做的事>] [--alt-file <没发的候选> …]   桌面会话交回复，回到那条消息的 thread（私信主界面用 --recipient-id <私信 id>）：全托管时由 daemon 发出（带署名，私信你一份，附上承诺、待办和没发的候选），退出 0；半托管不发，退出 2，照常起草等你确认
   sidekick reply --approved --draft-id <草稿 id>   你在桌面会话里批准了草稿：由 daemon 发出，带「approved by me」署名（关了署名就原样发草稿），不看托管模式
   sidekick desk-guide                  Claude 桌面 app 的会话怎么用上面这几条命令（工作区的 skill slack-desk 让会话先跑它）
   sidekick doctor                      体检：每一项不通过都给出修法（菜单栏面板 → 设置 → 诊断 是同一套）
@@ -88,7 +88,7 @@ const help = () => t(`sidekick — 本机的 agent 调度器
   sidekick wait --inbox               Run in the background by a Claude desktop app session: waits for DMs / @-mentions nobody claimed (when Settings → Who handles Slack is the desktop app), one JSON line each
   sidekick wait --thread <link> [--thread <link> …] [--all-replies]   Claim these threads and wait for their DMs, @-mentions and replies to you (from people your latest messages in a row @-ed or answered; anyone, in a thread you started); a session watching several threads repeats --thread and runs one process; --all-replies: every reply; stopped, it lets go
   sidekick release --thread <link>     Let go of a thread: its messages go back to the inbox or sidekick
-  sidekick reply --permalink <link> --text-file <file>   A desktop session hands over a reply, in that message's thread (a DM's main view: --recipient-id <DM id>): in Full auto the daemon sends it (signed, with a copy DMed to you), exit 0; in Approve first nothing is sent, exit 2, and the session drafts it for you as before
+  sidekick reply --permalink <link> --text-file <file> [--commits <what it promises for you>] [--todo <what is on you>] [--alt-file <a candidate not sent> …]   A desktop session hands over a reply, in that message's thread (a DM's main view: --recipient-id <DM id>): in Full auto the daemon sends it (signed, with a copy DMed to you that names the promise, your to-do and the candidates not sent), exit 0; in Approve first nothing is sent, exit 2, and the session drafts it for you as before
   sidekick reply --approved --draft-id <draft id>   You approved the draft in the desktop session: the daemon sends it, signed "approved by me" (the draft as is when signing is off), whatever the mode
   sidekick desk-guide                  How a Claude desktop app session uses the commands above (the workspace's skill slack-desk has the session run it first)
   sidekick doctor                      Diagnostics: every failing check says how to fix it (same as menu bar panel → Settings → Diagnostics)
@@ -406,7 +406,8 @@ main().catch((e) => {
 /**
  * `sidekick reply`: a Claude desktop session hands over its reply to a Slack message (desk.ts deskReply),
  * aimed like its draft: `--permalink` in that message's thread, `--recipient-id` in a DM's main view.
- * Full mode: the daemon sends it on its next pass and this waits to say how it went (exit 0 sent, 1 not).
+ * Full mode: the daemon sends it on its next pass and this waits to say how it went (exit 0 sent, 1 not);
+ * `--commits`, `--todo` and `--alt-file` (the candidates it was picked over) go in the copy to me.
  * Approve first: nothing is sent or recorded (exit 2); the session drafts the reply and waits for me.
  * `--approved --draft-id`: I approved that draft in the session; it goes as Slack holds it now, in any mode.
  */
@@ -448,7 +449,8 @@ async function replyFromDesk(): Promise<void> {
     return;
   }
   const { db } = ctx();
-  const id = deskReply(db, target, text, Date.now(), approved ? { approved, draftId } : {});
+  const notes = replyNotes({ commits: flag("commits"), todo: flag("todo"), alternatives: flags("alt-file").map((f) => readFileSync(f, "utf8")) });
+  const id = deskReply(db, target, text, Date.now(), approved ? { approved, draftId } : { notes });
   const state = () => db.prepare("SELECT status, result FROM approvals WHERE id = ?").get(id) as Pick<ApprovalRow, "status" | "result">;
   /** Wait up to `ms` for the daemon to send or fail; true once it did and this has said so. */
   const settled = async (ms: number): Promise<boolean> => {

@@ -14,7 +14,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { ApprovalRow, EventRow, TaskRow } from "./db.ts";
-import { AUTO_NOTE, RULE_NOTE } from "./approvals.ts";
+import { AUTO_NOTE, replyNotes, RULE_NOTE, type ReplyNotes } from "./approvals.ts";
 import type { Profile } from "./config.ts";
 import { createDraft, deleteDraft, usergroup } from "./slack.ts";
 import { hash, log, newId, sleep, VERSION } from "./util.ts";
@@ -93,7 +93,9 @@ export async function autoReplyAllowed(
 /**
  * A reply proposal becomes an approval card. Approved on the spot in full mode, or when an autoReply
  * rule allows it (`note` says which), so it goes out when the run ends without ever showing up as
- * pending; cards already waiting keep waiting for me.
+ * pending; cards already waiting keep waiting for me. With candidates (`options`), full mode sends the
+ * recommended one (`body`) and the others ride along in the copy to me; `hold` (a call only I can make)
+ * keeps the card waiting in any mode.
  */
 export async function proposeSlackReply(
   db: Database,
@@ -106,6 +108,7 @@ export async function proposeSlackReply(
   discardDraft: (draftId: string) => void | Promise<void> = deleteDraft,
   note: string = AUTO_NOTE,
   options: string[] = [],
+  o: { notes?: ReplyNotes; hold?: boolean } = {},
 ): Promise<string> {
   const task = db.prepare("SELECT * FROM tasks WHERE id = ?").get(taskId) as TaskRow | null;
   const ev = task?.event_id ? (db.prepare("SELECT * FROM events WHERE id = ?").get(task.event_id) as EventRow | null) : null;
@@ -139,14 +142,17 @@ export async function proposeSlackReply(
   }
   const id = newId("a");
   const now = Date.now();
-  // Candidates mean a decision is mine to make: such a card always waits for me, whatever the mode.
-  const choices = options.length ? [body, ...options] : undefined;
-  if (choices) auto = false;
+  if (o.hold) auto = false;
+  // Waiting for me, candidates are mine to pick from on the card; sent without me, they are what I read
+  // afterwards, with what the reply promised.
+  const choices = !auto && options.length ? [body, ...options] : undefined;
+  const notes = auto ? replyNotes({ ...o.notes, alternatives: options }) : (o.notes ?? {});
   db.prepare(`INSERT INTO approvals (id, task_id, run_id, kind, key, payload, created_at, status, decision_note, decided_at)
               VALUES (?, ?, ?, 'outbound', ?, ?, ?, ?, ?, ?)`)
-    .run(id, taskId, runId, hash({ kind: "slack.reply", body }), JSON.stringify({ kind: "slack.reply", ...target, text: body, reason, draftId, draftError, ...(choices ? { choices } : {}) }), now,
+    .run(id, taskId, runId, hash({ kind: "slack.reply", body }), JSON.stringify({ kind: "slack.reply", ...target, text: body, reason, draftId, draftError, ...notes, ...(choices ? { choices } : {}) }), now,
       auto ? "approved" : "pending", auto ? note : null, auto ? now : null);
   if (auto && note === RULE_NOTE) return "按 profile 的 autoReply 规则，这条回复不用审批，会在本轮结束后直接发出。本轮可以结束了。";
+  if (auto && options.length) return "全托管模式：text 那条会在本轮结束后直接发出，其余候选和 commits、todo 随副本私信给使用者。本轮可以结束了。";
   if (auto) return "全托管模式：这条回复会在本轮结束后直接发出。本轮可以结束了。";
   if (choices) return `已提交审批：使用者会在这 ${choices.length} 条候选里挑一条发出（或改了再发）。本轮可以结束了。`;
   return draftId
@@ -217,8 +223,11 @@ export async function serveMcp(): Promise<void> {
               type: "array",
               items: { type: "string" },
               maxItems: 2,
-              description: "要使用者拍板时（承诺时间、排期、口径），另外 1–2 条取向不同的候选回复，每条都是完整正文。使用者在审批卡上挑一条发；带候选的回复永远等使用者批，不会自动发出。",
+              description: "要使用者承诺或拍板时（时间、排期、范围、口径），另外 1–2 条取向不同的候选回复，每条都是完整正文。半托管时使用者在审批卡上挑一条发；全托管时 text 那条直接发出，这几条随副本私信给使用者。",
             },
+            commits: { type: "string", description: "这条回复替使用者承诺了什么（时间、范围、谁去做什么）；不含承诺就不填" },
+            todo: { type: "string", description: "回复里答应由使用者本人去做的事（只有他能做的，比如改平台配置、拍板）；全托管发出后私信里标成待办" },
+            hold: { type: "boolean", description: "只有使用者能定的事（权限口径、存量客户影响）设 true：全托管也等使用者挑" },
           },
           required: ["kind", "text"],
         },
@@ -252,7 +261,8 @@ export async function serveMcp(): Promise<void> {
           const options = replyOptions(a.options, a.text);
           const full = process.env.SIDEKICK_MODE === "full";
           const byRule = !full && !options.length && await autoReplyAllowed(db, taskId, a.text, autoReplyRules());
-          return text(await proposeSlackReply(db, taskId, runId, a.text, String(a.reason ?? ""), createDraft, full || byRule, deleteDraft, byRule ? RULE_NOTE : AUTO_NOTE, options));
+          return text(await proposeSlackReply(db, taskId, runId, a.text, String(a.reason ?? ""), createDraft, full || byRule, deleteDraft, byRule ? RULE_NOTE : AUTO_NOTE, options,
+            { notes: replyNotes(a), hold: a.hold === true }));
         }
       case "report":
         return text(report(db, taskId, String(a.outcome), String(a.summary ?? ""), a.evidence ? String(a.evidence) : undefined));

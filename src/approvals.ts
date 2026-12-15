@@ -74,6 +74,23 @@ export const RULE_NOTE = "按规则自动发送";
 const unseen = (note: string | null) => note === AUTO_NOTE || note === RULE_NOTE;
 
 /**
+ * What a reply that goes out without me carries for the copy DMed to me (notify.ts notifyAutoSent): what it
+ * promised on my behalf, what of that only I can do, and the candidates it was picked over.
+ */
+export type ReplyNotes = { commits?: string; todo?: string; alternatives?: string[] };
+
+/** Only the non-empty ones, trimmed and capped: they come from an agent. */
+export function replyNotes(raw: { commits?: unknown; todo?: unknown; alternatives?: unknown }): ReplyNotes {
+  const s = (v: unknown) => (typeof v === "string" ? v.trim().slice(0, 1000) : "");
+  const alternatives = Array.isArray(raw.alternatives) ? raw.alternatives.map(s).filter(Boolean).slice(0, 2) : [];
+  return {
+    ...(s(raw.commits) ? { commits: s(raw.commits) } : {}),
+    ...(s(raw.todo) ? { todo: s(raw.todo) } : {}),
+    ...(alternatives.length ? { alternatives } : {}),
+  };
+}
+
+/**
  * Act on every decided-but-unhandled approval. Runs in the daemon loop.
  * Tool approvals: the run that asked is gone, so requeue the task with the answer.
  * Outbound approvals: execute the action (approved) or discard the draft (denied).

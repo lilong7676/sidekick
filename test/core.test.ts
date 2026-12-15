@@ -9,7 +9,7 @@ import { API_STALL_MS, apiStall, claudeArgs, takeoverArgs, type LaunchSpec } fro
 import { collectSlack, parsePermalink, pickFromSearch, pickFromSocket, pickMessage, type SearchMatch, type Users } from "../src/slack.ts";
 import { ENGINE_DENY, manualTaskPrompt, needsConnectors, RETRY_LATER_MS, sessionFor, settle, systemPrompt, toolSetFor } from "../src/handle.ts";
 import { addManualTask, cancel, continueInClaude, mute, processNow, recentlyDeletedDrafts, slackPeople, taskDetail, unmute } from "../src/queries.ts";
-import { approvalLine } from "../src/notify.ts";
+import { approvalLine, autoSentLine } from "../src/notify.ts";
 import { setLang } from "../src/i18n.ts";
 import { Database } from "bun:sqlite";
 import { intakeSlack, isClosing, QUIET_MS } from "../src/intake.ts";
@@ -1081,15 +1081,53 @@ describe("candidate replies", () => {
     expect(replyOptions(undefined, "x")).toEqual([]);
   });
 
-  test("a card with candidates keeps them all and always waits for me, even in full mode", async () => {
+  test("approve first: a card with candidates keeps them all and waits for my pick", async () => {
     const db = freshDb();
     seedTask(db, "running", { kind: "mention", channel: "C9", ts: "5.5" });
-    const said = await proposeSlackReply(db, "t1", "r1", "今天下班前看完", "要你定时间", () => "Dr1", true, () => {}, AUTO_NOTE, ["明天上午给你"]);
+    const said = await proposeSlackReply(db, "t1", "r1", "今天下班前看完", "要你定时间", () => "Dr1", false, () => {}, AUTO_NOTE, ["明天上午给你"]);
     expect(said).toContain("2 条候选");
     const row = db.prepare("SELECT status, payload FROM approvals").get() as { status: string; payload: string };
     expect(row.status).toBe("pending");
     expect(JSON.parse(row.payload).choices).toEqual(["今天下班前看完", "明天上午给你"]);
     expect(approvalLine({ kind: "outbound", payload: row.payload }, "Leo：review", "")).toContain("另有 1 条候选");
+  });
+
+  // I picked the recommended one nearly every time, so in full mode it goes without me (2026-12-15).
+  test("full mode sends the recommended one; the others and what it promised go in the copy to me", async () => {
+    const db = freshDb();
+    seedTask(db, "running", { kind: "mention", channel: "C9", ts: "5.5" });
+    const said = await proposeSlackReply(db, "t1", "r1", "今天下班前看完", "要你定时间", () => "Dr1", true, () => {}, AUTO_NOTE, ["明天上午给你"],
+      { notes: { commits: "今天下班前看完", todo: "  " } });
+    expect(said).toContain("text 那条会在本轮结束后直接发出");
+    const row = db.prepare("SELECT status, decision_note, payload FROM approvals").get() as { status: string; decision_note: string; payload: string };
+    expect([row.status, row.decision_note]).toEqual(["approved", AUTO_NOTE]);
+    const p = JSON.parse(row.payload);
+    expect(p.choices).toBeUndefined();
+    expect([p.text, p.commits, p.todo, p.alternatives]).toEqual(["今天下班前看完", "今天下班前看完", undefined, ["明天上午给你"]]);
+  });
+
+  test("hold: a call only I can make waits for me even in full mode", async () => {
+    const db = freshDb();
+    seedTask(db, "running", { kind: "mention", channel: "C9", ts: "5.5" });
+    await proposeSlackReply(db, "t1", "r1", "存量商家不动", "权限口径", () => "Dr1", true, () => {}, AUTO_NOTE, ["存量一起迁"], { hold: true });
+    const row = db.prepare("SELECT status, payload FROM approvals").get() as { status: string; payload: string };
+    expect(row.status).toBe("pending");
+    expect(JSON.parse(row.payload).choices).toEqual(["存量商家不动", "存量一起迁"]);
+  });
+
+  test("the copy of a full-auto reply names the promise, my to-do and the candidates not sent", () => {
+    const line = autoSentLine({ commits: "马上调启动等待", todo: "在部署平台上调启动等待", alternatives: ["B 只止血", "C 交给有权限的人"] }, "A 全文", "Ann：服务 502", "https://x/p1");
+    expect(line.split("\n")).toEqual([
+      "全托管已代你回复，有件事等你做 · Ann：服务 502",
+      "> A 全文",
+      "替你承诺了：马上调启动等待",
+      ":warning: 待你做：在部署平台上调启动等待",
+      "没发的候选（要改口就在 thread 里补一句）：",
+      "> B 只止血",
+      "> C 交给有权限的人",
+      "https://x/p1",
+    ]);
+    expect(autoSentLine({}, "ok", "t", "")).toBe("全托管已代你回复 · t\n> ok");
   });
 });
 
