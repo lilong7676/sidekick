@@ -266,7 +266,7 @@ export function dmTarget(channel: string): DeskTarget | null {
  * the latest one from someone else where the reply goes. `notes` (full mode): what it promised, what is
  * on me, the candidates not sent, for the copy. Returns the approval's id.
  */
-export function deskReply(db: Database, target: DeskTarget, text: string, now = Date.now(), o: { approved?: boolean; draftId?: string; notes?: ReplyNotes } = {}): string {
+export function deskReply(db: Database, target: DeskTarget, text: string, now = Date.now(), o: { approved?: boolean; draftId?: string; blocks?: unknown[]; notes?: ReplyNotes } = {}): string {
   const others = "source = 'slack' AND channel = ? AND kind != 'mine'";
   const ev = ((target.about && db.prepare(`SELECT * FROM events WHERE ${others} AND ts = ?`).get(target.channel, target.about))
     || (target.threadTs
@@ -280,7 +280,7 @@ export function deskReply(db: Database, target: DeskTarget, text: string, now = 
   const id = newId("a");
   db.prepare(`INSERT INTO approvals (id, task_id, run_id, kind, key, payload, created_at, status, decision_note, decided_at)
               VALUES (?, ?, NULL, 'outbound', ?, ?, ?, 'approved', ?, ?)`)
-    .run(id, taskId, hash({ kind: "slack.reply", body: text }), JSON.stringify({ kind: "slack.reply", channel: target.channel, threadTs: target.threadTs, text, reason: "desktop session", draftId: o.draftId ?? null, ...o.notes }),
+    .run(id, taskId, hash({ kind: "slack.reply", body: text }), JSON.stringify({ kind: "slack.reply", channel: target.channel, threadTs: target.threadTs, text, reason: "desktop session", draftId: o.draftId ?? null, blocks: o.blocks?.length ? o.blocks : undefined, ...o.notes }),
       now, o.approved ? null : AUTO_NOTE, now);
   return id;
 }

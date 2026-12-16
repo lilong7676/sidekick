@@ -7,7 +7,7 @@ import {
   deskGuide,
   beat, claim, CLAIM_TTL_MS, claimOf, DESK_QUIET_MS, deskReply, dmTarget, INBOX, INBOX_ALIVE_MS, INBOX_GONE_MS, INBOX_STALE_MS, inboxBacklog, inboxHeld, poll, release, strandedInbox, take, threadKey, threadTarget, watchedThreads,
 } from "../src/desk.ts";
-import { AUTO_NOTE, processDecisions, SIGN_APPROVED, SIGN_AUTO } from "../src/approvals.ts";
+import { AUTO_NOTE, processDecisions, replyBlocks, SIGN_APPROVED, SIGN_AUTO } from "../src/approvals.ts";
 import type { ApprovalRow } from "../src/db.ts";
 import { intakeSlack, isClosing } from "../src/intake.ts";
 import { heard } from "../src/listener.ts";
@@ -409,6 +409,40 @@ describe("a desktop session's reply in full mode", () => {
     const log: string[] = [];
     await processDecisions(db, () => false, { ...sender(log), deleteDraft: (d: string) => void log.push(`delete-draft ${d}`) }, undefined, { sign: true });
     expect(log).toEqual(["delete-draft Dr1", `send C1 100.000001 fixed [${SIGN_APPROVED}]`]);
+  });
+
+  test("an approved draft goes as Slack holds it, links included: its text is only a preview", async () => {
+    const draft = [{
+      type: "rich_text",
+      elements: [{ type: "rich_text_section", elements: [
+        { type: "text", text: "see " },
+        { type: "link", url: "https://example.com/prd.md", text: "the PRD" },
+      ] }],
+    }];
+    const db = freshDb();
+    const id = deskReply(db, { channel: "C1", threadTs: "100.000001", about: null }, "see the PRD", Date.now(), { approved: true, draftId: "Dr1", blocks: draft });
+    expect(JSON.parse((db.prepare("SELECT payload FROM approvals WHERE id = ?").get(id) as { payload: string }).payload).blocks).toEqual(draft);
+    const sent: Array<{ body: string; blocks?: unknown[] }> = [];
+    const capture = { ...sender([]), sendMessage: (_c: string, _ts: string | null, body: string, blocks?: unknown[]) => void sent.push({ body, blocks }) };
+    await processDecisions(db, () => false, capture, undefined, { sign: true });
+    expect(sent).toEqual([{ body: "see the PRD", blocks: [{ type: "context", elements: [{ type: "mrkdwn", text: SIGN_APPROVED }] }, ...draft] }]);
+
+    // Signing off and the draft already deleted in Slack (nothing of mine there since): still its blocks, unsigned.
+    const gone = freshDb();
+    deskReply(gone, { channel: "C1", threadTs: "100.000001", about: null }, "see the PRD", Date.now() - 5_000, { approved: true, draftId: "Dr1", blocks: draft });
+    const plain: Array<{ body: string; blocks?: unknown[] }> = [];
+    await processDecisions(gone, () => false, { ...capture, liveDrafts: () => new Set<string>(), sendMessage: (_c: string, _ts: string | null, body: string, blocks?: unknown[]) => void plain.push({ body, blocks }) }, undefined, { sign: false });
+    expect(plain).toEqual([{ body: "see the PRD", blocks: draft }]);
+  });
+
+  test("a reply without draft blocks is signed text in sections, as before", () => {
+    const db = freshDb();
+    const id = deskReply(db, { channel: "C1", threadTs: "100.000001", about: null }, "fixed", Date.now(), { approved: true, draftId: "Dr1", blocks: [] });
+    expect("blocks" in JSON.parse((db.prepare("SELECT payload FROM approvals WHERE id = ?").get(id) as { payload: string }).payload)).toBe(false);
+    expect(replyBlocks("fixed", false, [])).toEqual([
+      { type: "context", elements: [{ type: "mrkdwn", text: SIGN_APPROVED }] },
+      { type: "section", text: { type: "mrkdwn", text: "fixed" } },
+    ]);
   });
 
   test("with signing off the approved draft itself is sent; if I sent it from Slack meanwhile, nothing goes twice", async () => {
