@@ -18,7 +18,8 @@ import type { RunHandle } from "./runner.ts";
 import { setLang, t } from "./i18n.ts";
 import { effectiveMode, loadSettings, pickupEmoji, timetableSwitch, uiLang } from "./settings.ts";
 import { cachedMe, collectSlack, collectWatched, dmSelf, keepSocketMessage } from "./slack.ts";
-import { claimOf, type DeskStatus, inboxBacklog, inboxHeld, strandedInbox, WATCH_POLL_MS, WATCH_SAFETY_MS, watchedThreads } from "./desk.ts";
+import { claimOf, type DeskStatus, INBOX_STALE_MS, inboxBacklog, inboxHeld, strandedInbox, WATCH_POLL_MS, WATCH_SAFETY_MS, watchedThreads } from "./desk.ts";
+import { dispatchT3, releaseT3Claims } from "./t3.ts";
 import { inboxSkip, intakeSlack } from "./intake.ts";
 import { startTaskRun } from "./handle.ts";
 import { reactPickedUp } from "./pickup.ts";
@@ -126,6 +127,9 @@ export async function runDaemon(profiles: Profile[], opts: DaemonOptions = {}): 
   // been gone INBOX_LOST_MS, so an inbox that only restarts its wait is not reported. null: not held since.
   let inboxLastHeld: number | null = null;
   const INBOX_LOST_MS = 30_000;
+  // handler t3: why handing over to T3 Code last stopped (logged once per change), and when I was told.
+  let t3Failure: string | null = null;
+  let t3ToldAt = 0;
   // handler desktop: whether the inbox is there, for the panel and the menu bar to show until it is back.
   const deskStatus = (): DeskStatus | null => {
     if (!slackOn(first.profile) || loadSettings().handler !== "desktop") return null;
@@ -345,8 +349,30 @@ export async function runDaemon(profiles: Profile[], opts: DaemonOptions = {}): 
             );
           }
         }
+        // handler t3: threads in T3 Code take Slack (t3.ts). Any other handler: the threads T3 held go back.
+        if (settings.handler !== "t3") {
+          const released = releaseT3Claims(db);
+          if (released) log(`t3: let go of ${released} thread(s) handed to T3 Code`);
+        }
         if (settings.handler === "sidekick") intakeSlack(db);
-        else if (s === first && Date.now() - strandedToldAt > 3600_000) {
+        else if (settings.handler === "t3") {
+          if (s === first && slackOn(profile)) {
+            const r = await dispatchT3(db, { root: profile.root, me: cachedMe(db), dmMergeHours: settings.dmMergeHours, skip: inboxSkip() });
+            if (r.sent) log(`t3: handed ${r.sent} conversation(s) to T3 Code, ${r.started} in new thread(s)`);
+            const failure = r.failed ? (r.failed.down ? "T3 Code is not running" : r.failed.error) : null;
+            if (failure !== t3Failure) log(failure ? `t3: handing over stopped: ${failure}` : "t3: handing over works again");
+            t3Failure = failure;
+            if (r.failed && Date.now() - r.failed.waitingSince >= INBOX_STALE_MS && Date.now() - t3ToldAt > 3600_000) {
+              t3ToldAt = Date.now();
+              notifyLocal(
+                t("sidekick：Slack 消息没交给 T3 Code", "sidekick: Slack messages are waiting for T3 Code"),
+                r.failed.down
+                  ? t("T3 Code 没在运行，私信 / @你 先攒着。打开 T3 Code 后会自动补派。", "T3 Code is not running, so DMs / @-mentions are kept for now. They go out on their own once T3 Code is open.")
+                  : t(`交给 T3 Code 失败：${r.failed.error}。面板 → 设置 → 诊断 看怎么修。`, `Handing over to T3 Code failed: ${r.failed.error}. See how to fix it in the panel → Settings → Diagnostics.`),
+              );
+            }
+          }
+        } else if (s === first && Date.now() - strandedToldAt > 3600_000) {
           const stranded = strandedInbox(db, inboxSkip());
           if (stranded) {
             strandedToldAt = Date.now();

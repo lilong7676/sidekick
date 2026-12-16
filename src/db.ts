@@ -55,11 +55,22 @@ export interface WaiterRow {
   thread_ts: string | null;
   /** Every reply in the thread wakes the session, not only DMs, @me and replies to me (desk.ts take). */
   all_replies: number;
+  /** The waiting `sidekick wait`; 0 (t3.ts T3_PID) for a thread handed to T3 Code, held by the daemon. */
   pid: number | null;
   /** The thread is read from this Slack ts on (slack.ts collectWatched moves it on). */
   since_ts: string | null;
   created_at: number;
   seen_at: number;
+}
+
+/** The T3 Code thread a Slack conversation went to (handler t3, t3.ts). */
+export interface T3ThreadRow {
+  /** "thread:<channel>:<thread ts>", or "dm:<channel>" for a DM's main view. */
+  conversation: string;
+  thread_id: string;
+  created_at: number;
+  /** The last time a message of the conversation went to the thread. */
+  sent_at: number;
 }
 
 export interface TaskRow {
@@ -215,6 +226,13 @@ export function openDb(stateDir: string): Database {
       since_ts    TEXT,
       created_at  INTEGER NOT NULL,
       seen_at     INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS t3_threads (
+      conversation TEXT PRIMARY KEY,
+      thread_id    TEXT NOT NULL,
+      created_at   INTEGER NOT NULL,
+      sent_at      INTEGER NOT NULL
     );
   `);
   const eventColumns = (db.prepare("PRAGMA table_info(events)").all() as Array<{ name: string }>).map((c) => c.name);

@@ -50,9 +50,10 @@ const SettingsSchema = z.object({
   /**
    * Who works on Slack (desk.ts). sidekick: each DM / @me becomes a task run by claude -p. desktop:
    * sidekick only collects; sessions in the Claude desktop app take the messages through
-   * `sidekick wait --inbox`. Either way, a thread a session claimed (`sidekick wait --thread`) goes to it.
+   * `sidekick wait --inbox`. t3: sidekick only collects and hands each conversation to a thread in
+   * T3 Code (t3.ts). Whichever it is, a thread a session claimed (`sidekick wait --thread`) goes to it.
    */
-  handler: z.enum(["sidekick", "desktop"]).default("sidekick"),
+  handler: z.enum(["sidekick", "desktop", "t3"]).default("sidekick"),
   /**
    * What not to work on (intake.ts): messages from these people, @-mentions in these channels (Slack
    * ids). They still become tasks, closed as skipped, so I can see them and run one anyway.

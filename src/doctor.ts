@@ -7,6 +7,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Profile } from "./config.ts";
 import { claimedThreads, inboxWaiting } from "./desk.ts";
+import { T3_CLI, t3Status } from "./t3.ts";
 import { isUnwritten, readPersona } from "./persona.ts";
 import { t } from "./i18n.ts";
 import type { SlackStatus } from "./realtime.ts";
@@ -337,6 +338,35 @@ function deskCheck(db: Database | null, now: number): Body {
   };
 }
 
+/** handler t3: `t3` is there, T3 Code is running, and the workspace is one of its projects (t3.ts). */
+async function t3Check(profile: Profile): Promise<Body> {
+  if (!existsSync(T3_CLI)) {
+    return {
+      status: "fail",
+      detail: t(`找不到 ${T3_CLI}`, `${T3_CLI} not found`),
+      fix: t("装 T3 Code 桌面 app 并打开一次，它会装好 t3 命令；不想用 T3 了就在 设置 → 谁来处理 Slack 换回去", "Install the T3 Code desktop app and open it once: it installs the t3 command. To stop using T3, switch Settings → Who handles Slack back"),
+    };
+  }
+  const r = await t3Status(profile.root);
+  if (r === "ok") return { status: "ok", detail: t("T3 Code 在运行，工作区是它的项目", "T3 Code is running, and the workspace is one of its projects") };
+  if (r === "down") {
+    return {
+      status: "warn",
+      detail: t("T3 Code 没在运行：私信和 @你 先攒着，打开后自动补派", "T3 Code is not running: DMs and @-mentions are kept, and go out once it is open"),
+      fix: t("打开 T3 Code", "Open T3 Code"),
+    };
+  }
+  if (r === "no-project") {
+    return {
+      status: "fail",
+      detail: t(`工作区 ${profile.root} 不是 T3 Code 的项目，开不了会话`, `The workspace ${profile.root} is not a T3 Code project, so no thread can start there`),
+      fix: t("在 T3 Code 里把工作区加成项目", "Add the workspace as a project in T3 Code"),
+      command: `${shellQuote(T3_CLI)} project add ${shellQuote(profile.root)}`,
+    };
+  }
+  return { status: "fail", detail: t(`t3 出错：${r.error}`, `t3 failed: ${r.error}`) };
+}
+
 interface DaemonApi { ok: boolean; error?: string; slack?: SlackStatus; version?: string }
 
 /** From the CLI: ask the running daemon for its live state (and whether it answers at all). */
@@ -379,6 +409,7 @@ export async function runDoctor(input: DoctorInput): Promise<DoctorReport> {
       ? [check("reaction", t("接手时的表情", "Pickup reaction"), () => reactionCheck(input.db, pickupEmoji(settings, input.profile!.slack.pickupReaction)!))]
       : []),
     ...(input.profile && settings.handler === "desktop" ? [check("desk", t("Claude 桌面 app 接 Slack", "Slack in the Claude desktop app"), () => deskCheck(input.db, now))] : []),
+    ...(input.profile && settings.handler === "t3" ? [check("t3", t("T3 Code 接 Slack", "Slack in T3 Code"), () => t3Check(input.profile!))] : []),
   ]);
   return { at: Date.now(), checks };
 }

@@ -12,9 +12,10 @@ import { runGuard } from "./guard.ts";
 import { serveMcp } from "./mcp.ts";
 import { addManualTask, cancel, deleteTask, handback, takeover } from "./queries.ts";
 import { shellQuote } from "./runner.ts";
-import { cachedMe, collectSlack, draftById, parsePermalink, permalink } from "./slack.ts";
+import { cachedMe, collectSlack, draftById, parsePermalink } from "./slack.ts";
 import { inboxSkip, intakeSlack, isClosing } from "./intake.ts";
-import { claim, CLAIM_LOOKBACK_SEC, deskGuide, deskReply, type DeskTarget, dmTarget, INBOX, INBOX_MAX_CONVERSATIONS, poll, type Poll, release, REPLY_WAIT_MS, threadKey, threadTarget, WAIT_POLL_MS } from "./desk.ts";
+import { claim, CLAIM_LOOKBACK_SEC, deskGuide, deskReply, type DeskTarget, dmTarget, eventLine, INBOX, INBOX_MAX_CONVERSATIONS, poll, type Poll, release, REPLY_WAIT_MS, threadKey, threadTarget, WAIT_POLL_MS } from "./desk.ts";
+import { claimForT3 } from "./t3.ts";
 import { startTaskRun } from "./handle.ts";
 import { clip, log, setLogDir, VERSION } from "./util.ts";
 import { setLang, t } from "./i18n.ts";
@@ -64,10 +65,11 @@ const help = () => t(`sidekick — 本机的 agent 调度器
   sidekick delete <task>               删除任务记录（运行、日志、审批卡、Slack 里的草稿）
   sidekick wait --inbox               Claude 桌面 app 的会话在后台跑它：等到没人认领的私信 / @你（设置 → 谁来处理 Slack 选桌面 app 时），每条一行 JSON
   sidekick wait --thread <链接> [--thread <链接> …] [--all-replies]   认领这些 thread 并等它们的私信、@你和回你的话（你最近连发的几条里 @ 过或回复过的人接着回；你发起的 thread 谁回都算）；一个会话盯几个 thread 就写几个 --thread，只占一个进程；--all-replies：所有回复；被停掉就放开
+  sidekick claim --thread <链接> [--thread <链接> …] [--all-replies]   T3 Code 的会话认领这些 thread（设置 → 谁来处理 Slack 选 T3 Code 时）：之后它们的私信、@你和回你的话，由 sidekick 作为新的一轮发到这个会话
   sidekick release --thread <链接>     放开 thread：之后的消息回到 inbox 或 sidekick
   sidekick reply --permalink <链接> --text-file <文件> [--commits <替你承诺了什么>] [--todo <要你本人做的事>] [--alt-file <没发的候选> …]   桌面会话交回复，回到那条消息的 thread（私信主界面用 --recipient-id <私信 id>）：全托管时由 daemon 发出（带署名，私信你一份，附上承诺、待办和没发的候选），退出 0；半托管不发，退出 2，照常起草等你确认
   sidekick reply --approved --draft-id <草稿 id>   你在桌面会话里批准了草稿：由 daemon 发出，带「approved by me」署名（关了署名就原样发草稿），不看托管模式
-  sidekick desk-guide                  Claude 桌面 app 的会话怎么用上面这几条命令（工作区的 skill slack-desk 让会话先跑它）
+  sidekick desk-guide                  Claude 桌面 app 的会话怎么用上面这几条命令（工作区的 skill slack-desk 让会话先跑它）；在 T3 Code 的会话里跑，打印 T3 的用法
   sidekick doctor                      体检：每一项不通过都给出修法（菜单栏面板 → 设置 → 诊断 是同一套）
   sidekick --version                   版本号
   全局：--profile <名字>`, `sidekick — a local agent dispatcher
@@ -87,10 +89,11 @@ const help = () => t(`sidekick — 本机的 agent 调度器
   sidekick delete <task>               Delete the task record (runs, logs, approval cards, the draft in Slack)
   sidekick wait --inbox               Run in the background by a Claude desktop app session: waits for DMs / @-mentions nobody claimed (when Settings → Who handles Slack is the desktop app), one JSON line each
   sidekick wait --thread <link> [--thread <link> …] [--all-replies]   Claim these threads and wait for their DMs, @-mentions and replies to you (from people your latest messages in a row @-ed or answered; anyone, in a thread you started); a session watching several threads repeats --thread and runs one process; --all-replies: every reply; stopped, it lets go
+  sidekick claim --thread <link> [--thread <link> …] [--all-replies]   A T3 Code thread claims these threads (when Settings → Who handles Slack is T3 Code): from then on sidekick sends their DMs, @-mentions and replies to you to that thread as a new turn
   sidekick release --thread <link>     Let go of a thread: its messages go back to the inbox or sidekick
   sidekick reply --permalink <link> --text-file <file> [--commits <what it promises for you>] [--todo <what is on you>] [--alt-file <a candidate not sent> …]   A desktop session hands over a reply, in that message's thread (a DM's main view: --recipient-id <DM id>): in Full auto the daemon sends it (signed, with a copy DMed to you that names the promise, your to-do and the candidates not sent), exit 0; in Approve first nothing is sent, exit 2, and the session drafts it for you as before
   sidekick reply --approved --draft-id <draft id>   You approved the draft in the desktop session: the daemon sends it, signed "approved by me" (the draft as is when signing is off), whatever the mode
-  sidekick desk-guide                  How a Claude desktop app session uses the commands above (the workspace's skill slack-desk has the session run it first)
+  sidekick desk-guide                  How a Claude desktop app session uses the commands above (the workspace's skill slack-desk has the session run it first); run in a T3 Code thread, the T3 how-to
   sidekick doctor                      Diagnostics: every failing check says how to fix it (same as menu bar panel → Settings → Diagnostics)
   sidekick --version                   Version
   Global: --profile <name>`);
@@ -263,6 +266,27 @@ async function main(): Promise<void> {
       return;
     }
 
+    case "claim": {
+      const { db } = ctx();
+      const threadId = process.env.T3CODE_THREAD_ID;
+      const links = flags("thread").map((link) => ({ link, p: parsePermalink(link) }));
+      if (!links.length || links.some((l) => !l.p)) {
+        throw new Error(t("用法：sidekick claim --thread <Slack 链接> [--thread <Slack 链接> …] [--all-replies]", "Usage: sidekick claim --thread <Slack link> [--thread <Slack link> …] [--all-replies]"));
+      }
+      if (loadSettings().handler !== "t3" || !threadId) {
+        throw new Error(t(
+          "sidekick claim 只给 T3 Code 的会话用（设置 → 谁来处理 Slack 选 T3 Code 时）。Claude 桌面 app 的会话用 sidekick wait --thread 认领。",
+          "sidekick claim is for T3 Code threads (when Settings → Who handles Slack is T3 Code). A Claude desktop app session claims with sidekick wait --thread.",
+        ));
+      }
+      claimForT3(db, links.map(({ p }) => ({ channel: p!.channel, root: p!.threadTs ?? p!.ts })), threadId, { allReplies: has("all-replies") });
+      console.log(t(
+        `已认领 ${links.length} 个 thread：之后的私信、@你和回你的话会作为新的一轮发到这个会话。`,
+        `Claimed ${links.length} thread(s): their DMs, @-mentions and replies to you now come to this thread as new turns.`,
+      ));
+      return;
+    }
+
     case "reply":
       return replyFromDesk();
 
@@ -294,6 +318,17 @@ async function main(): Promise<void> {
       console.log(help());
   }
 }
+
+/** Why `sidekick wait --inbox` gets nothing: Slack is not handed to the Claude desktop app. */
+const notDesktop = (handler: string) => handler === "t3"
+  ? t(
+    "现在由 T3 Code 处理 Slack，inbox 收不到消息。要交给 Claude 桌面 app，在面板 设置 → 谁来处理 Slack 选「Claude 桌面 app」。",
+    "T3 Code handles Slack now, so the inbox gets nothing. To hand Slack to the Claude desktop app, choose it under Settings → Who handles Slack in the panel.",
+  )
+  : t(
+    "现在由 sidekick 自己处理 Slack，inbox 收不到消息。要交给 Claude 桌面 app，在面板 设置 → 谁来处理 Slack 选「Claude 桌面 app」。",
+    "sidekick handles Slack itself now, so the inbox gets nothing. To hand Slack to the Claude desktop app, choose it under Settings → Who handles Slack in the panel.",
+  );
 
 /**
  * `sidekick wait`: what a Claude desktop session runs in the background (desk.ts). Returns with one JSON
@@ -332,12 +367,8 @@ async function waitForSlack(): Promise<void> {
     }
     skip = (ev) => isClosing(ev.text);
   } else if (has("inbox")) {
-    if (loadSettings().handler !== "desktop") {
-      throw new Error(t(
-        "现在由 sidekick 自己处理 Slack，inbox 收不到消息。要交给 Claude 桌面 app，在面板 设置 → 谁来处理 Slack 选「Claude 桌面 app」。",
-        "sidekick handles Slack itself now, so the inbox gets nothing. To hand Slack to the Claude desktop app, choose it under Settings → Who handles Slack in the panel.",
-      ));
-    }
+    const handler = loadSettings().handler;
+    if (handler !== "desktop") throw new Error(notDesktop(handler));
     held.set(INBOX, "inbox");
     claim(db, { key: INBOX, pid });
     skip = inboxSkip();
@@ -368,6 +399,12 @@ async function waitForSlack(): Promise<void> {
       continue;
     }
     if (r.lost.length) {
+      // handler t3 lets go of the inbox (t3.ts dispatchT3): say why, so the session stops instead of handing over.
+      const handler = loadSettings().handler;
+      if (r.lost.includes(INBOX) && handler !== "desktop") {
+        console.error(notDesktop(handler));
+        process.exit(1);
+      }
       for (const key of r.lost) {
         console.error(t(`另一个会话接手了 ${held.get(key)}，这里不再等它。`, `Another session took ${held.get(key)} over; this wait lets it go.`));
       }
@@ -375,18 +412,7 @@ async function waitForSlack(): Promise<void> {
     }
     const events = r.events;
     if (events.length) {
-      for (const ev of events) {
-        console.log(JSON.stringify({
-          kind: ev.kind,
-          link: me && ev.channel && ev.ts ? permalink(me, ev.channel, ev.ts, ev.thread_ts) : null,
-          channel: ev.channel,
-          channel_name: ev.channel_name,
-          thread_ts: ev.thread_ts,
-          ts: ev.ts,
-          user: ev.user_name ?? ev.user_id,
-          text: ev.text,
-        }));
-      }
+      for (const ev of events) console.log(eventLine(me, ev));
       process.exit(0);
     }
     if (Date.now() >= until) {
