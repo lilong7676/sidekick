@@ -2,8 +2,9 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openDb, setMeta } from "../src/db.ts";
-import { lastReaction, PICKUP_WINDOW_MS, pickedUp, reactPickedUp, toReact } from "../src/pickup.ts";
+import { openDb, setMeta, type EventRow } from "../src/db.ts";
+import { markReplied } from "../src/desk.ts";
+import { lastReaction, PICKUP_WINDOW_MS, pickedUp, reactPickedUp, toReact, withdrawUnanswered } from "../src/pickup.ts";
 
 const freshDb = () => {
   const db = openDb(mkdtempSync(join(tmpdir(), "sidekick-pickup-")));
@@ -72,5 +73,50 @@ describe("the pickup reaction", () => {
     expect(lastReaction(db)).toMatchObject({ emoji: "claude-logo-icon", error: "invalid_name" });
     expect(await reactPickedUp(db, "claude-logo-icon", async () => { throw new Error("not again"); }, now)).toBe(0);
     expect(await reactPickedUp(db, null, async () => { throw new Error("off"); }, now)).toBe(0);
+  });
+
+  test("remembers which emoji went on, so it can come off again", async () => {
+    const db = freshDb();
+    const now = Date.now();
+    const ok = event(db, {}, now);
+    const closing = event(db, { channel: "C2", text: "好的收到" }, now);
+    await reactPickedUp(db, "eyes", async () => {}, now);
+    const reaction = (id: number) => (db.prepare("SELECT reaction FROM events WHERE id = ?").get(id) as Pick<EventRow, "reaction">).reaction;
+    expect([reaction(ok), reaction(closing)]).toEqual(["eyes", null]); // several closing words are still closing
+  });
+});
+
+describe("taking the pickup reaction off what a session left unanswered", () => {
+  const replied = (db: ReturnType<typeof openDb>, id: number) => (db.prepare("SELECT replied_at FROM events WHERE id = ?").get(id) as Pick<EventRow, "replied_at">).replied_at;
+
+  test("a reply answers the whole DM, but only its own thread in a channel, and only what was taken up before it", () => {
+    const db = freshDb();
+    const now = Date.now();
+    const dmTop = event(db, { kind: "dm", channel: "D1", ts: "100.000001" }, now);
+    const dmThread = event(db, { kind: "dm", channel: "D1", thread_ts: "100.000001" }, now);
+    const there = event(db, { thread_ts: "200.000001" }, now);
+    const elsewhere = event(db, { thread_ts: "300.000001" }, now);
+    const later = event(db, { thread_ts: "200.000001", agoMs: -5_000 }, now); // taken up after the reply
+    markReplied(db, { channel: "D1", threadTs: null }, now);
+    markReplied(db, { channel: "C1", threadTs: "200.000001" }, now);
+    expect([dmTop, dmThread, there, elsewhere, later].map((id) => replied(db, id) !== null)).toEqual([true, true, true, false, false]);
+  });
+
+  test("comes off the conversation's unanswered messages only, once", async () => {
+    const db = freshDb();
+    const now = Date.now();
+    const a = event(db, { thread_ts: "200.000001" }, now);
+    const b = event(db, { thread_ts: "200.000001" }, now);
+    const other = event(db, { thread_ts: "300.000001" }, now);
+    for (const id of [a, b, other]) db.prepare("UPDATE events SET reaction = 'eyes' WHERE id = ?").run(id);
+    db.prepare("UPDATE events SET replied_at = ? WHERE id = ?").run(now, a);
+    const calls: string[] = [];
+    const fn = async (channel: string, ts: string, emoji: string) => { calls.push(`${channel} ${ts} ${emoji}`); };
+    expect(await withdrawUnanswered(db, "thread:C1:200.000001", fn)).toBe(1);
+    expect(await withdrawUnanswered(db, "thread:C1:200.000001", fn)).toBe(0);
+    const ts = (db.prepare("SELECT ts FROM events WHERE id = ?").get(b) as { ts: string }).ts;
+    expect(calls).toEqual([`C1 ${ts} eyes`]);
+    expect(await withdrawUnanswered(db, "thread:C1:300.000001", async () => { throw new Error("no_permission"); })).toBe(0);
+    expect((db.prepare("SELECT reaction FROM events WHERE id = ?").get(other) as Pick<EventRow, "reaction">).reaction).toBeNull(); // tried once
   });
 });

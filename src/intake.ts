@@ -84,6 +84,7 @@ function quietUntil(ev: EventRow, hold: number | null, now = Date.now()): number
  * conversation already handled it is kept with the task, and one it opens is skipped (skipReason). The
  * agent always found no reply was needed, and each such run still cost $0.4–3.8: 3 of the first 60
  * conversations opened with one (2026-11-19). A bare @ is not one: it asks me to look at the thread.
+ * Several in a row are one too ("好的收到", "ok 收到 谢谢"): a "好的收到" got the pickup reaction (2026-12-16).
  */
 export function isClosing(text: string | null): boolean {
   const rest = (text ?? "").replace(/<@[A-Z0-9]+>/g, "");
@@ -94,7 +95,8 @@ export function isClosing(text: string | null): boolean {
     .replace(/\p{Extended_Pictographic}|\u{FE0F}|\u{200D}/gu, "")
     .toLowerCase();
   if (!s) return true; // only emoji
-  return /^(好|好的|好滴|好嘞|好哒|好了|嗯+|哦+|噢+|ok+|okay|欧克|收到|了解|明白|知道了|谢谢|谢啦|多谢|感谢|辛苦|辛苦了|thx|thanks|thankyou|ty|哈+|h+a+|nice|cool|牛|棒)$/.test(s);
+  // Repeats come from the outer +: a "嗯+" inside it could split "嗯嗯嗯…" every way and backtrack for ever.
+  return /^(?:好|好的|好滴|好嘞|好哒|好了|嗯|哦|噢|ok+|okay|欧克|收到|了解|明白|知道了|谢谢|谢啦|多谢|感谢|辛苦|辛苦了|thx|thanks|thankyou|ty|哈|h+a+|nice|cool|牛|棒)+$/.test(s);
 }
 
 /** Still at work: a new message in its conversation always joins. */

@@ -17,6 +17,9 @@
 //                           same T3 thread, and the reading of claimed threads (slack.ts collectWatched),
 //                           isReplyToMe and the pickup reaction (pickup.ts) work as they do for desktop
 //                           sessions. Leaving handler t3 drops these claims at once (releaseT3Claims).
+//   turn over               a hand-off notes the thread's run count (turn_from); once a later run has
+//                           ended and nothing runs or waits for an answer, the turn is over, and the
+//                           pickup reaction comes off what it left unanswered (pickup.ts withdrawUnanswered).
 //   T3 not running          `t3` exits 1 saying no server runs: what was taken goes back undelivered and
 //                           is tried again next tick (the daemon tells me once it has waited a while).
 //
@@ -28,7 +31,8 @@ import { join } from "node:path";
 import type { EventRow, T3ThreadRow } from "./db.ts";
 import { claim, CLAIM_LOOKBACK_SEC, CLAIM_TTL_MS, eventLine, INBOX, INBOX_MAX_CONVERSATIONS, release, take, threadKey } from "./desk.ts";
 import { isClosing } from "./intake.ts";
-import type { Me } from "./slack.ts";
+import { withdrawUnanswered } from "./pickup.ts";
+import { unreact, type Me } from "./slack.ts";
 import { clip, HOME, runProcess } from "./util.ts";
 
 /** The `t3` the T3 Code desktop app installs for this user. */
@@ -63,12 +67,16 @@ function mappedThread(db: Database, conversation: string, ev: EventRow, now: num
   return fresh(threadRow(db, conversation)) ?? (ev.kind === "dm" && ev.thread_ts ? fresh(threadRow(db, `dm:${ev.channel}`)) : null);
 }
 
-/** Remember that the conversation went to this thread, and hold its Slack thread for it. */
-function handedTo(db: Database, conversation: string, threadId: string, now: number, o: { allReplies?: boolean } = {}): void {
+/**
+ * Remember that the conversation went to this thread, and hold its Slack thread for it. `turnFrom`: the
+ * thread's run count before this hand-off, to see its turn end (none when a thread claims it itself).
+ */
+function handedTo(db: Database, conversation: string, threadId: string, now: number, o: { allReplies?: boolean; turnFrom?: number } = {}): void {
   db.prepare(`
-    INSERT INTO t3_threads (conversation, thread_id, created_at, sent_at) VALUES (?, ?, ?, ?)
-    ON CONFLICT(conversation) DO UPDATE SET thread_id = excluded.thread_id, sent_at = excluded.sent_at`)
-    .run(conversation, threadId, now, now);
+    INSERT INTO t3_threads (conversation, thread_id, created_at, sent_at, turn_from) VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(conversation) DO UPDATE SET thread_id = excluded.thread_id, sent_at = excluded.sent_at,
+      turn_from = coalesce(excluded.turn_from, turn_from)`)
+    .run(conversation, threadId, now, now, o.turnFrom ?? null);
   if (!conversation.startsWith("thread:")) return;
   const [, channel, root] = conversation.split(":");
   const held = db.prepare("SELECT pid FROM waiters WHERE key = ?").get(conversation) as { pid: number | null } | null;
@@ -119,6 +127,36 @@ export function firstMessage(lines: string[], previous: string | null): string {
   ].join("\n");
 }
 
+/** What `t3 thread show --json` says about a thread; null when it cannot be read. */
+interface ShownThread { archived?: boolean; runCount?: number; activeRunId?: string | null; pendingRequestCount?: number }
+function shownThread(r: T3Run): ShownThread | null {
+  if (r.code !== 0) return null;
+  try {
+    return (JSON.parse(r.stdout) as { thread?: ShownThread }).thread ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Hand-offs whose turn is over: a run after it has ended, and nothing runs or waits for my answer (or the
+ * thread is archived or gone). What the turn left unanswered loses its pickup reaction. Returns how many.
+ */
+async function settleTurns(db: Database, exec: T3Exec, unreactFn: typeof unreact): Promise<number> {
+  const watched = db.prepare("SELECT * FROM t3_threads WHERE turn_from IS NOT NULL").all() as T3ThreadRow[];
+  let withdrawn = 0;
+  for (const row of watched) {
+    const shown = await exec(["thread", "show", row.thread_id, "--json", "--messages", "0"]);
+    if (t3Down(shown)) break;
+    const t = shownThread(shown);
+    const over = !t || t.archived || ((t.runCount ?? 0) > row.turn_from! && !t.activeRunId && !t.pendingRequestCount);
+    if (!over) continue;
+    db.prepare("UPDATE t3_threads SET turn_from = NULL WHERE conversation = ?").run(row.conversation);
+    withdrawn += await withdrawUnanswered(db, row.conversation, unreactFn);
+  }
+  return withdrawn;
+}
+
 export function followUp(lines: string[]): string {
   return ["这个 Slack 对话又有人找你：接着按 skill slack-desk 的 thread 会话处理。", "", ...lines].join("\n");
 }
@@ -133,6 +171,8 @@ export interface T3Options {
   dmMergeHours: number | null;
   /** A rule leaves this inbox message out (intake.ts inboxSkip). */
   skip?: (ev: EventRow) => boolean;
+  /** Takes a pickup reaction off (slack.ts unreact). Tests pass a fake. */
+  unreact?: typeof unreact;
 }
 
 export interface T3Tick {
@@ -141,6 +181,8 @@ export interface T3Tick {
   started: number;
   /** Handing over stopped here: T3 was not running, or `t3` failed. What was left goes back undelivered. */
   failed: { down: boolean; error: string; waitingSince: number } | null;
+  /** Pickup reactions taken off messages a finished turn left unanswered. */
+  withdrawn: number;
 }
 
 /**
@@ -153,6 +195,7 @@ export async function dispatchT3(db: Database, o: T3Options): Promise<T3Tick> {
   const exec = o.exec ?? t3Exec;
   renewT3Claims(db, now);
   release(db, INBOX); // a desktop inbox still waiting from before the switch lets go (its wait ends)
+  const withdrawn = await settleTurns(db, exec, o.unreact ?? unreact);
 
   const batches: Array<{ conversation: string; events: EventRow[] }> = [];
   const held = db.prepare("SELECT key FROM waiters WHERE pid = ? AND key LIKE 'thread:%' AND seen_at > ?").all(T3_PID, now - CLAIM_TTL_MS) as Array<{ key: string }>;
@@ -167,7 +210,7 @@ export async function dispatchT3(db: Database, o: T3Options): Promise<T3Tick> {
   }
   for (const [conversation, events] of byConversation) batches.push({ conversation, events });
 
-  const tick: T3Tick = { sent: 0, started: 0, failed: null };
+  const tick: T3Tick = { sent: 0, started: 0, failed: null, withdrawn };
   for (const [i, b] of batches.entries()) {
     const lines = b.events.map((ev) => eventLine(o.me, ev));
     const fail = (r: T3Run) => {
@@ -181,16 +224,11 @@ export async function dispatchT3(db: Database, o: T3Options): Promise<T3Tick> {
     if (mapped) {
       const shown = await exec(["thread", "show", mapped.thread_id, "--json", "--messages", "0"]);
       if (t3Down(shown)) return fail(shown);
-      let archived = true; // not found: as good as archived
-      if (shown.code === 0) {
-        try {
-          archived = Boolean((JSON.parse(shown.stdout) as { thread?: { archived?: boolean } }).thread?.archived);
-        } catch { /* unreadable: start a new thread rather than lose the message */ }
-      }
-      if (!archived) {
+      const t = shownThread(shown); // not found or unreadable: as good as archived, start a new thread rather than lose the message
+      if (t && !t.archived) {
         const sent = await exec(["thread", "send", mapped.thread_id, "-"], followUp(lines));
         if (sent.code === 0) {
-          handedTo(db, b.conversation, mapped.thread_id, now);
+          handedTo(db, b.conversation, mapped.thread_id, now, { turnFrom: t.runCount ?? 0 });
           tick.sent += 1;
           continue;
         }
@@ -201,7 +239,7 @@ export async function dispatchT3(db: Database, o: T3Options): Promise<T3Tick> {
     const started = await exec(["thread", "start", "--title", threadTitle(b.events), o.root, "-"], firstMessage(lines, previous));
     const threadId = started.stdout.trim().split("\n").at(-1)?.trim() ?? "";
     if (started.code !== 0 || !threadId) return fail(started);
-    handedTo(db, b.conversation, threadId, now);
+    handedTo(db, b.conversation, threadId, now, { turnFrom: 0 });
     tick.sent += 1;
     tick.started += 1;
   }
