@@ -15,7 +15,7 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
     "preact": "11.2.0",
-    "slackcli": "github:lilong7676/slackcli#72762969ffe4288abdfd80aa3eff0f92b73fe92e",
+    "slackcli": "github:lilong7676/slackcli#d92fdc7cea503af316fe806454c89feaab8bdf67",
     "zod": "4.6.7"
   },
   "devDependencies": {

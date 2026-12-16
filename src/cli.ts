@@ -442,6 +442,7 @@ async function replyFromDesk(): Promise<void> {
   const draftId = flag("draft-id");
   let target: DeskTarget | null;
   let text: string;
+  let blocks: unknown[] = [];
   if (approved) {
     if (!draftId) throw new Error(t("用法：sidekick reply --approved --draft-id <草稿 id>", "Usage: sidekick reply --approved --draft-id <draft id>"));
     const draft = await draftById(draftId);
@@ -455,6 +456,7 @@ async function replyFromDesk(): Promise<void> {
     }
     target = { channel: draft.channel, threadTs: draft.threadTs, about: null };
     text = draft.text.trim();
+    blocks = draft.blocks; // what goes out: text is only a preview, without link URLs (slack.ts draftById)
   } else {
     const link = parsePermalink(flag("permalink") ?? "");
     const dm = flag("recipient-id");
@@ -476,7 +478,7 @@ async function replyFromDesk(): Promise<void> {
   }
   const { db } = ctx();
   const notes = replyNotes({ commits: flag("commits"), todo: flag("todo"), alternatives: flags("alt-file").map((f) => readFileSync(f, "utf8")) });
-  const id = deskReply(db, target, text, Date.now(), approved ? { approved, draftId } : { notes });
+  const id = deskReply(db, target, text, Date.now(), approved ? { approved, draftId, blocks } : { notes });
   const state = () => db.prepare("SELECT status, result FROM approvals WHERE id = ?").get(id) as Pick<ApprovalRow, "status" | "result">;
   /** Wait up to `ms` for the daemon to send or fail; true once it did and this has said so. */
   const settled = async (ms: number): Promise<boolean> => {

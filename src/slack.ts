@@ -461,11 +461,15 @@ export async function liveDraftIds(): Promise<Set<string> | null> {
   return drafts.length >= DRAFT_LIST_LIMIT ? null : new Set(drafts.map((d) => d.draft_id));
 }
 
-/** One of my unsent drafts as Slack holds it now (edits I made in the composer included), or null if it is gone. */
-export async function draftById(id: string): Promise<{ channel: string; threadTs: string | null; text: string } | null> {
-  const r = await slackJson<{ drafts?: Array<{ draft_id: string; channel_id: string; thread_ts?: string; text?: string }> }>(["messages", "list-drafts", "--limit", String(DRAFT_LIST_LIMIT)]);
+/**
+ * One of my unsent drafts as Slack holds it now (edits I made in the composer included), or null if it is
+ * gone. `text` is only a plain preview: a link is its label alone, styles are gone. `blocks` (rich_text)
+ * is the draft itself, links included; a reply re-posted from `text` lost its links (2026-12-16).
+ */
+export async function draftById(id: string): Promise<{ channel: string; threadTs: string | null; text: string; blocks: unknown[] } | null> {
+  const r = await slackJson<{ drafts?: Array<{ draft_id: string; channel_id: string; thread_ts?: string; text?: string; blocks?: unknown[] }> }>(["messages", "list-drafts", "--limit", String(DRAFT_LIST_LIMIT)]);
   const d = (r.drafts ?? []).find((x) => x.draft_id === id);
-  return d ? { channel: d.channel_id, threadTs: d.thread_ts ?? null, text: d.text ?? "" } : null;
+  return d ? { channel: d.channel_id, threadTs: d.thread_ts ?? null, text: d.text ?? "", blocks: Array.isArray(d.blocks) ? d.blocks : [] } : null;
 }
 
 /** The first message I posted in this conversation (or thread) after `sinceSec`, or null if none. */

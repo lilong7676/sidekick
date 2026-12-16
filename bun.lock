@@ -7,7 +7,7 @@
       "dependencies": {
         "@modelcontextprotocol/sdk": "1.32.2",
         "preact": "11.2.0",
-        "slackcli": "github:lilong7676/slackcli#72762969ffe4288abdfd80aa3eff0f92b73fe92e",
+        "slackcli": "github:lilong7676/slackcli#d92fdc7cea503af316fe806454c89feaab8bdf67",
         "zod": "4.6.7",
       },
       "devDependencies": {
@@ -309,7 +309,7 @@
 
     "signal-exit": ["signal-exit@4.1.0", "", {}, "sha512-bzyZ1e88w9O1iNJbKnOlvYTrWPDl46O1bG0D3XInv+9tkPrxrN8jUUTiFlDkkmKWgn1M6CfIA13SuGqOa9Korw=="],
 
-    "slackcli": ["slackcli@github:lilong7676/slackcli#7276296", { "dependencies": { "@logtape/file": "2.3.6", "@logtape/logtape": "2.3.6", "@logtape/redaction": "2.3.6", "@slack/web-api": "^7.15.2", "chalk": "^5.3.0", "commander": "^12.1.0", "ora": "^8.1.1" }, "bin": { "slackcli": "src/index.ts" } }, "lilong7676-slackcli-7276296", "sha512-PRdzoopDxnarIopg64rKa5y6EDUtzTCmwZJdzOsvvtIo9FZDiH1++JS4GHZoPHfNuIou5owbflDkEWVjympCnw=="],
+    "slackcli": ["slackcli@github:lilong7676/slackcli#d92fdc7", { "dependencies": { "@logtape/file": "2.3.6", "@logtape/logtape": "2.3.6", "@logtape/redaction": "2.3.6", "@slack/web-api": "^7.15.2", "chalk": "^5.3.0", "commander": "^12.1.0", "ora": "^8.1.1" }, "bin": { "slackcli": "src/index.ts" } }, "lilong7676-slackcli-d92fdc7", "sha512-X8JBJzhCp/I8P1ItEsvEq5i/usVXdsu2bMsTLTIXYOqsmXOYJrAgiZnfmKI1OahommPS/ZzuOeOCMbDFO7JpAQ=="],
 
     "statuses": ["statuses@2.0.2", "", {}, "sha512-DvEy55V3DB7uknRo+4iOGT5fP1slR8wQohVdknigZPMpMstaKJQWhwiYBACJE3Ul2pTnATihhBYnRhZQHGBiRw=="],
 

@@ -46,8 +46,14 @@ export const SIGN_APPROVED = ":speaking_head_in_silhouette: Drafted by sidekick 
 export const SIGN_AUTO = ":speaking_head_in_silhouette: Auto-reply by sidekick · not yet reviewed by me";
 const SECTION_MAX = 3000; // Slack's limit for one section's text
 
-/** A signed reply: the signature as a context block (small grey text), then the text in sections. */
-export function replyBlocks(text: string, auto: boolean): unknown[] {
+/**
+ * A signed reply: the signature as a context block (small grey text), then the reply. A draft I approved
+ * goes as Slack holds it (`draft`, rich_text), since its text is a preview without link URLs; any other
+ * reply is mrkdwn text, in sections.
+ */
+export function replyBlocks(text: string, auto: boolean, draft?: unknown[]): unknown[] {
+  const sign = { type: "context", elements: [{ type: "mrkdwn", text: auto ? SIGN_AUTO : SIGN_APPROVED }] };
+  if (draft?.length) return [sign, ...draft];
   const sections: string[] = [];
   let rest = text;
   while (rest.length > SECTION_MAX) {
@@ -57,10 +63,7 @@ export function replyBlocks(text: string, auto: boolean): unknown[] {
     rest = rest.slice(at).replace(/^\n/, "");
   }
   sections.push(rest);
-  return [
-    { type: "context", elements: [{ type: "mrkdwn", text: auto ? SIGN_AUTO : SIGN_APPROVED }] },
-    ...sections.map((s) => ({ type: "section", text: { type: "mrkdwn", text: s } })),
-  ];
+  return [sign, ...sections.map((s) => ({ type: "section", text: { type: "mrkdwn", text: s } }))];
 }
 
 /** Results that say a reply card was settled in Slack, by me, rather than in sidekick. */
@@ -141,14 +144,16 @@ export async function processDecisions(
             }
           }
           const body: string = edited ? payload.editedText : payload.text;
+          // A draft approved in a desktop session: its rich_text, links included (desk.ts deskReply).
+          const draft: unknown[] | undefined = !edited && Array.isArray(payload.blocks) && payload.blocks.length ? payload.blocks : undefined;
           if (opts.sign) {
-            // A draft is plain text and cannot carry the signature: it goes, and the reply is posted signed.
+            // A draft cannot carry the signature: it goes, and the reply is posted signed.
             if (payload.draftId && !gone) await sender.deleteDraft(payload.draftId);
-            await sender.sendMessage(payload.channel, payload.threadTs ?? null, body, replyBlocks(body, unseen(a.decision_note)));
+            await sender.sendMessage(payload.channel, payload.threadTs ?? null, body, replyBlocks(body, unseen(a.decision_note), draft));
           } else if (payload.draftId && !gone && !edited) await sender.sendDraft(payload.draftId);
           else {
             if (payload.draftId && !gone) await sender.deleteDraft(payload.draftId);
-            await sender.sendMessage(payload.channel, payload.threadTs ?? null, body);
+            await sender.sendMessage(payload.channel, payload.threadTs ?? null, body, draft);
           }
           db.prepare("UPDATE approvals SET status = 'executed', result = 'executed: sent' WHERE id = ?").run(a.id);
           if (task && !hasPending(db, a.task_id)) setTaskStatus(db, a.task_id, "done", { outcome: "replied" });
