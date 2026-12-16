@@ -744,6 +744,11 @@ describe("follow-ups: a burst is one run, and a closing word is not worked on", 
   test("what counts as a closing word", () => {
     for (const s of ["好了", "好的！", "欧克", "ok", "OK~", "收到", "谢谢", "哈哈哈", "嗯嗯", ":+1:", "👍👍", "<@U0733BA64AE> :pray:", "thanks!"]) expect(isClosing(s)).toBe(true);
     for (const s of ["那你发吧", "hao wo kankan", "你慢慢搞", "好了吗？上了没", "ok 那我先合了", "可以按照这个改", "", "<@U0733BA64AE>", " <@U1> <@U2> "]) expect(isClosing(s)).toBe(false);
+    for (const s of ["好的收到", "ok 收到 谢谢", "好的好的", "嗯嗯好的", "哈哈 thanks"]) expect(isClosing(s)).toBe(true);
+    for (const s of ["好的，没事我问问其他人", "收到，我下午看"]) expect(isClosing(s)).toBe(false);
+    const started = performance.now();
+    expect(isClosing(`${"嗯".repeat(5000)}吗`)).toBe(false); // no runaway backtracking
+    expect(performance.now() - started).toBeLessThan(100);
   });
 });
 

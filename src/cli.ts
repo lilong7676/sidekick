@@ -14,7 +14,7 @@ import { addManualTask, cancel, deleteTask, handback, takeover } from "./queries
 import { shellQuote } from "./runner.ts";
 import { cachedMe, collectSlack, draftById, parsePermalink } from "./slack.ts";
 import { inboxSkip, intakeSlack, isClosing } from "./intake.ts";
-import { claim, CLAIM_LOOKBACK_SEC, deskGuide, deskReply, type DeskTarget, dmTarget, eventLine, INBOX, INBOX_MAX_CONVERSATIONS, poll, type Poll, release, REPLY_WAIT_MS, threadKey, threadTarget, WAIT_POLL_MS } from "./desk.ts";
+import { claim, CLAIM_LOOKBACK_SEC, deskGuide, deskReply, type DeskTarget, dmTarget, eventLine, INBOX, INBOX_MAX_CONVERSATIONS, markReplied, poll, type Poll, release, REPLY_WAIT_MS, threadKey, threadTarget, WAIT_POLL_MS } from "./desk.ts";
 import { claimForT3 } from "./t3.ts";
 import { startTaskRun } from "./handle.ts";
 import { clip, log, setLogDir, VERSION } from "./util.ts";
@@ -471,12 +471,13 @@ async function replyFromDesk(): Promise<void> {
     text = readFileSync(file, "utf8").trim();
   }
   if (!text) throw new Error(t("回复是空的", "The reply is empty"));
+  const { db } = ctx();
+  markReplied(db, target); // drafted or sent, it is answered: the pickup reaction stays (pickup.ts)
   if (!approved && effectiveMode(loadSettings()).mode !== "full") {
     console.log(t("半托管：没有发。照常起草，等使用者确认后再发。", "Approve first: not sent. Draft the reply and send it once the user agrees."));
     process.exitCode = 2;
     return;
   }
-  const { db } = ctx();
   const notes = replyNotes({ commits: flag("commits"), todo: flag("todo"), alternatives: flags("alt-file").map((f) => readFileSync(f, "utf8")) });
   const id = deskReply(db, target, text, Date.now(), approved ? { approved, draftId, blocks } : { notes });
   const state = () => db.prepare("SELECT status, result FROM approvals WHERE id = ?").get(id) as Pick<ApprovalRow, "status" | "result">;
