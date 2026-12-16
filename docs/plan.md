@@ -217,6 +217,18 @@ emoji 选一个工作区里很少有人用的，最好是自定义的。Slack �
   - 每条只试一次，失败只记日志和诊断，不挡消息交付。daemon 停了一阵子，接手超过 10 分钟的不补点。
   - 不摘：回复本身说明处理完了。
 
+**交给 T3 Code（`handler: t3`）**（2026-12-16，使用者提出，会话 59061880；`t3.ts`）。使用者在比较几个 agent 宿主，可能还会回到 Claude 桌面 app，所以 T3 只是第三个选项：`desktop` 的代码、`sidekick wait`、桌面版用法和工作区的 skill slack-desk 都不改，在设置 → 谁来处理 Slack 里随时切回去。Phase 0 实测见 [adr/0004](adr/0004-t3-handler.md)。
+
+- **T3 能从外面开会话、发消息。** `t3 thread start <项目> -` 开会话并打印 id，`t3 thread send <id> -` 往会话里发一条：会话忙着时排成下一轮，不打断。所以没有 inbox 会话、待命会话和 `sidekick wait`，由 daemon 每轮直接派：
+  - 先派 T3 认领着的 thread（私信、@我、回我的话，和桌面会话的等待拿到的一样），再派 inbox 里的新对话，一轮最多 3 个，对话静默 30 秒才派，连发几条合成一轮（都复用 `desk.ts` 的 `take`）。
+  - 记下对话去了哪个会话（`t3_threads` 表）：thread 按根消息，私信主界面按私信。已有会话的对话用 `send` 发过去；没有的，或者那个会话已归档、已删除的，开一个新会话，消息里告诉它旧会话的 id。私信主界面只在 `dmMergeHours`（默认 2 小时）内发回同一个会话，和 sidekick 自己的任务合并窗口一致；私信里另开的 thread 没有自己的会话时，跟着私信走。
+  - 新会话的第一条消息让它「按 skill slack-desk 的 thread 会话处理」，后面每行是一条消息的 JSON，格式和 `sidekick wait` 的输出一样（`eventLine`）。权限和模型都跟 T3 的默认设置。
+- **认领照桌面会话的来。** 交给 T3 的 thread 在 `waiters` 里记一条认领，pid 填 0（`T3_PID`），由 daemon 续到最后一次派发后 24 小时（`T3_HOLD_MS`）。这样读认领的 thread、判断「回我的话」、接手时点表情都不用另写。过了 24 小时，再有人私信或 @我，照样发回同一个会话并重新认领。使用者在 T3 里贴链接开的会话，用 `sidekick claim --thread <链接> [--all-replies]` 认领：它从 T3 注入的 `T3CODE_THREAD_ID` 知道是哪个会话。
+- **用法按宿主打印。** `sidekick desk-guide` 看到 `T3CODE_THREAD_ID` 就打印 `templates/t3.md`，否则照旧打印 `templates/desk.md`（测试钉住桌面版逐字不变）。T3 版里没有 inbox 和等待，挑候选、问「发吧」用 AskUserQuestion，会话自己用 `t3_thread_group` 放进 Slack 分组、用 `t3_thread_update` 改标题。
+- **切换。** 切到 T3 时，还在等的桌面 inbox 被放开：新版本的 `sidekick wait --inbox` 说明现在由 T3 处理后退出，旧版本按「另一个 inbox 接手了」退出。桌面会话认领着的 thread 不动，等它的等待结束。切走 T3 时，T3 认领的 thread 立刻放开，消息回到 inbox 或 sidekick；T3 里的会话留着。
+- **T3 没在运行时**（`t3` 退出 1，报 `No running T3 Code server`），取出的消息放回去，下一轮再派。攒了 5 分钟还没派出去，弹一次系统通知，最多一小时一次。没装 T3 的后台服务，T3 跟着桌面 app 起停（2026-12-16 使用者定了先不装）。
+- **诊断**多一项：`t3` 在不在、T3 在不在运行、工作区是不是 T3 的项目（不是就给出 `t3 project add <工作区>`）。
+
 ## 6. 执行器
 
 一期直接 spawn Claude Code CLI，选型理由见 [adr/0001](adr/0001-runner-spawn-claude-cli.md)。一次运行：

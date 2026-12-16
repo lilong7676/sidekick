@@ -26,6 +26,7 @@
 //   desk-guide        how a desktop session uses all this (templates/desk.md), printed with this machine's
 //                     paths. The workspace's skill slack-desk holds only my rules and has the session run
 //                     it first, so a change to these commands reaches the sessions with the next version.
+//                     Run in a T3 Code thread, it prints the T3 how-to instead (templates/t3.md, t3.ts).
 //
 // A waiter renews a heartbeat while it waits. A thread stays claimed for CLAIM_TTL_MS after the last
 // one, so its session can work between two waits; a wait that is killed (session archived, background
@@ -35,10 +36,11 @@ import type { Database } from "bun:sqlite";
 import { AUTO_NOTE, type ReplyNotes } from "./approvals.ts";
 import { ANYONE, type EventRow, type WaiterRow } from "./db.ts";
 import { t } from "./i18n.ts";
-import type { SlackLink } from "./slack.ts";
+import { type Me, permalink, type SlackLink } from "./slack.ts";
 import { shellQuote } from "./runner.ts";
 import { clip, hash, newId, SELF, SLACKCLI } from "./util.ts";
 import guide from "../templates/desk.md" with { type: "text" };
+import t3Guide from "../templates/t3.md" with { type: "text" };
 
 export const INBOX = "inbox";
 /** A thread stays its session's this long after the last heartbeat. */
@@ -283,7 +285,30 @@ export function deskReply(db: Database, target: DeskTarget, text: string, now = 
   return id;
 }
 
-/** `sidekick desk-guide`: the desktop sessions' how-to, with the commands as this machine runs them. */
-export function deskGuide(): string {
-  return guide.replaceAll("{{sidekick}}", SELF.map(shellQuote).join(" ")).replaceAll("{{slackcli}}", shellQuote(SLACKCLI));
+/**
+ * One message as a session gets it: a JSON line, the same from `sidekick wait` (desktop) and from the
+ * daemon handing a conversation to T3 Code (t3.ts).
+ */
+export function eventLine(me: Me | null, ev: EventRow): string {
+  return JSON.stringify({
+    kind: ev.kind,
+    link: me && ev.channel && ev.ts ? permalink(me, ev.channel, ev.ts, ev.thread_ts) : null,
+    channel: ev.channel,
+    channel_name: ev.channel_name,
+    thread_ts: ev.thread_ts,
+    ts: ev.ts,
+    user: ev.user_name ?? ev.user_id,
+    text: ev.text,
+  });
+}
+
+/**
+ * `sidekick desk-guide`: the sessions' how-to, with the commands as this machine runs them. A thread in
+ * T3 Code (T3 puts T3CODE_THREAD_ID in its agents' environment) gets the T3 one (templates/t3.md); a
+ * session in the Claude desktop app, the desktop one (templates/desk.md).
+ */
+export function deskGuide(env: Record<string, string | undefined> = process.env): string {
+  return (env.T3CODE_THREAD_ID ? t3Guide : guide)
+    .replaceAll("{{sidekick}}", SELF.map(shellQuote).join(" "))
+    .replaceAll("{{slackcli}}", shellQuote(SLACKCLI));
 }

@@ -39,6 +39,7 @@ src/
   setup.ts          首次设置 / 换工作区：没有 profile 的文件夹按模板建好
   intake.ts         Slack 消息 → 任务（同一对话合并）；跳过规则、收尾话、下班时间只收不处理
   desk.ts           交给 Claude 桌面 app：sidekick wait 的认领、心跳、交付（handler: desktop 时的 inbox，以及会话认领的 thread）
+  t3.ts             交给 T3 Code：每轮用 t3 thread start / send 把对话派给 T3 的会话（handler: t3），记下对话去了哪个会话
   handle.ts         处理一个任务：prompt、启动参数、跑完后的状态
   facts.ts          运行前查好、写进 prompt 的事实：发信人在哪些用户组、消息里 PR 的状态
   runner.ts         spawn claude -p（接口按 ACP 形状）
@@ -52,6 +53,7 @@ src/
   db.ts config.ts notify.ts util.ts
 web/                管理界面（Preact，Bun 打包，由 daemon 提供）
 templates/          profile.yaml、slack.md（处理 Slack 的通用流程）、me.md（分身）；首次设置时拷进工作区，不写任何公司信息
+                    desk.md、t3.md：Claude 桌面 app / T3 Code 的会话怎么接 Slack，sidekick desk-guide 按宿主打印
 app/                Swift 菜单栏 app，也是唯一的安装方式：make install 把编译好的 daemon 和 slackcli 一起装进 Sidekick.app（make zip 打发布包），
                     app 把 daemon 装成 ~/Library/LaunchAgents 下的 LaunchAgent（DaemonService.swift）；
                     图标源文件是 Resources/AppIcon.svg，改完跑 make icon 重新生成 AppIcon.icns，两个都提交

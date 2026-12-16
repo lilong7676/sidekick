@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ANYONE, getTask, openDb, type EventRow } from "../src/db.ts";
@@ -12,6 +12,7 @@ import type { ApprovalRow } from "../src/db.ts";
 import { intakeSlack, isClosing } from "../src/intake.ts";
 import { heard } from "../src/listener.ts";
 import { pickThreadMessages } from "../src/slack.ts";
+import { shellQuote } from "../src/runner.ts";
 import { SELF, SLACKCLI } from "../src/util.ts";
 
 const freshDb = () => openDb(mkdtempSync(join(tmpdir(), "sidekick-desk-")));
@@ -436,10 +437,26 @@ describe("a desktop session's reply in full mode", () => {
 
 describe("desk-guide", () => {
   test("prints the how-to with this machine's commands, and nothing of the user's", () => {
-    const g = deskGuide();
+    const g = deskGuide({});
     expect(g).not.toContain("{{");
     expect(g).toContain(`${SELF.join(" ")} wait --inbox`);
     expect(g).toContain(`${SLACKCLI} conversations read --permalink`);
     expect(g).toContain("skill `slack-desk`");
+  });
+
+  test("a session in the Claude desktop app gets the desktop how-to, exactly as the template has it", () => {
+    const desktop = readFileSync(join(import.meta.dir, "../templates/desk.md"), "utf8")
+      .replaceAll("{{sidekick}}", SELF.map(shellQuote).join(" ")).replaceAll("{{slackcli}}", shellQuote(SLACKCLI));
+    expect(deskGuide({ HOME: "/Users/x" })).toBe(desktop);
+  });
+
+  test("a thread in T3 Code gets the T3 how-to: claim instead of wait, no inbox", () => {
+    const g = deskGuide({ T3CODE_THREAD_ID: "thread-1" });
+    expect(g).not.toContain("{{");
+    expect(g).toContain("在 T3 Code 里接 Slack");
+    expect(g).toContain(`${SELF.join(" ")} claim --thread`);
+    expect(g).toContain(`${SELF.join(" ")} reply --permalink`);
+    expect(g).not.toContain("wait --inbox");
+    expect(g).not.toContain("wrap_up");
   });
 });
