@@ -72,7 +72,7 @@ const help = () => t(`sidekick — 本机的 agent 调度器
   sidekick reply --approved --draft-id <草稿 id>   你在桌面会话里批准了草稿：由 daemon 发出，带「approved by me」署名（关了署名就原样发草稿），不看托管模式
   sidekick ack --permalink <链接>      桌面或 T3 的会话确认要回这条消息：daemon 以你的名义给它点表情（设置 → 回复方式 → 确认要回时点表情），让对方知道在处理了；不回的不点
   sidekick desk-guide [--triage]       Claude 桌面 app 的会话怎么用上面这几条命令（工作区的 skill slack-desk 让会话先跑它）；在 T3 Code 的会话里跑，打印 T3 的用法；--triage 打印 T3 分诊会话的用法
-  sidekick route --conversation <key> (--to <会话 id> --reason <证据> | --new | --skip --reason <理由>)   T3 的 Slack 分诊会话交结论：转给已有会话、新开会话，或不用回
+  sidekick route --conversation <key> (--to <会话 id> --reason <证据> | --new --reason <理由> | --skip --reason <理由>)   T3 的 Slack 分诊会话交结论：转给已有会话、新开会话，或不用回
   sidekick doctor                      体检：每一项不通过都给出修法（菜单栏面板 → 设置 → 诊断 是同一套）
   sidekick --version                   版本号
   全局：--profile <名字>`, `sidekick — a local agent dispatcher
@@ -98,7 +98,7 @@ const help = () => t(`sidekick — 本机的 agent 调度器
   sidekick reply --approved --draft-id <draft id>   You approved the draft in the desktop session: the daemon sends it, signed "approved by me" (the draft as is when signing is off), whatever the mode
   sidekick ack --permalink <link>      A desktop or T3 session will answer this message: the daemon reacts to it as you (Settings → Replies → Reaction when it will answer), so the writer knows it is being handled; nothing is put on what goes unanswered
   sidekick desk-guide [--triage]       How a Claude desktop app session uses the commands above (the workspace's skill slack-desk has the session run it first); run in a T3 Code thread, the T3 how-to; --triage, the T3 triage thread's
-  sidekick route --conversation <key> (--to <thread id> --reason <evidence> | --new | --skip --reason <why>)   The Slack triage thread in T3 decides: hand to an open thread, start a new one, or no answer needed
+  sidekick route --conversation <key> (--to <thread id> --reason <evidence> | --new --reason <why> | --skip --reason <why>)   The Slack triage thread in T3 decides: hand to an open thread, start a new one, or no answer needed
   sidekick doctor                      Diagnostics: every failing check says how to fix it (same as menu bar panel → Settings → Diagnostics)
   sidekick --version                   Version
   Global: --profile <name>`);
@@ -301,10 +301,10 @@ async function main(): Promise<void> {
       const reason = flag("reason")?.trim() || undefined;
       const picked = [to !== undefined, has("new"), has("skip")].filter(Boolean).length;
       const decision = to !== undefined ? "to" : has("new") ? "new" : "skip";
-      if (!conversation || picked !== 1 || (decision !== "new" && !reason) || (to !== undefined && !/^\w[\w:.-]*$/.test(to))) {
+      if (!conversation || picked !== 1 || !reason || (to !== undefined && !/^\w[\w:.-]*$/.test(to))) {
         throw new Error(t(
-          "用法：sidekick route --conversation <key> (--to <会话 id> --reason <证据> | --new | --skip --reason <为什么不用回>)",
-          "Usage: sidekick route --conversation <key> (--to <thread id> --reason <evidence> | --new | --skip --reason <why no answer>)",
+          "用法：sidekick route --conversation <key> (--to <会话 id> --reason <证据> | --new --reason <比对过哪些会话、为什么都不是> | --skip --reason <为什么不用回>)",
+          "Usage: sidekick route --conversation <key> (--to <thread id> --reason <evidence> | --new --reason <threads compared, and why none> | --skip --reason <why no answer>)",
         ));
       }
       const caller = process.env.T3CODE_THREAD_ID;

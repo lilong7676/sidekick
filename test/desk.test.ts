@@ -499,7 +499,7 @@ describe("desk-guide", () => {
     expect(g).not.toContain("{{");
     expect(g).toContain("Slack 分诊会话");
     expect(g).toContain(`${SELF.join(" ")} route --conversation <key> --to`);
-    expect(g).toContain(`${SELF.join(" ")} route --conversation <key> --new`);
+    expect(g).toContain(`${SELF.join(" ")} route --conversation <key> --new --reason`);
     expect(g).toContain(`${SELF.join(" ")} route --conversation <key> --skip`);
     expect(g).not.toContain("reply --permalink");
   });

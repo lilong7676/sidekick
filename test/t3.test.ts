@@ -2,8 +2,9 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { getMeta, openDb, type EventRow, type T3ThreadRow, type T3TriageRow, type WaiterRow } from "../src/db.ts";
+import { getMeta, openDb, setMeta, type EventRow, type T3ThreadRow, type T3TriageRow, type WaiterRow } from "../src/db.ts";
 import { claim, CLAIM_TTL_MS, claimOf, INBOX, threadKey } from "../src/desk.ts";
+import { VERSION } from "../src/util.ts";
 import { claimForT3, conversationKey, dispatchT3, releaseT3Claims, renewT3Claims, route, T3_HOLD_MS, T3_PID, TRIAGE_META, TRIAGE_MODEL, TRIAGE_TIMEOUT_MS, type T3Exec, type T3Options } from "../src/t3.ts";
 
 const freshDb = () => openDb(mkdtempSync(join(tmpdir(), "sidekick-t3-")));
@@ -24,13 +25,17 @@ const mapped = (db: Db, conversation: string) => db.prepare("SELECT * FROM t3_th
 const waiter = (db: Db, key: string) => db.prepare("SELECT * FROM waiters WHERE key = ?").get(key) as WaiterRow | null;
 const triageRows = (db: Db) => db.prepare("SELECT * FROM t3_triage ORDER BY id").all() as T3TriageRow[];
 
-/** A T3 Code that starts threads mcp:t1, mcp:t2 …, knows them and their titles, and can be closed or have threads archived. */
+/**
+ * A T3 Code that starts threads mcp:t1, mcp:t2 …, knows them, their titles and what else `thread list`
+ * says of them (`listed`), and can be closed, have threads archived, or fail to list.
+ */
 function fakeT3() {
   const calls: Array<{ args: string[]; input?: string }> = [];
   const known = new Set<string>();
   const archived = new Set<string>();
   const titles = new Map<string, string>();
-  const state = { down: false, n: 0, noModel: false };
+  const listed = new Map<string, Record<string, unknown>>();
+  const state = { down: false, n: 0, noModel: false, noList: false };
   const exec: T3Exec = async (args, input) => {
     calls.push({ args, input });
     if (state.down) return { code: 1, stdout: "", stderr: "No running T3 Code server uses /Users/x/.t3. Start T3 Code, then retry." };
@@ -44,7 +49,8 @@ function fakeT3() {
       return { code: 0, stdout: `${tid}\n`, stderr: "" };
     }
     if (sub === "list") {
-      return { code: 0, stdout: JSON.stringify([...known].filter((t) => !archived.has(t)).map((t) => ({ threadId: t, title: titles.get(t) ?? "" }))), stderr: "" };
+      if (state.noList) return { code: 1, stdout: "", stderr: "list failed" };
+      return { code: 0, stdout: JSON.stringify([...known].filter((t) => !archived.has(t)).map((t) => ({ threadId: t, title: titles.get(t) ?? "", settled: false, ...listed.get(t) }))), stderr: "" };
     }
     if (sub === "show") return known.has(id!) ? { code: 0, stdout: JSON.stringify({ thread: { threadId: id, archived: archived.has(id!) }, messages: [] }), stderr: "" } : missing;
     if (sub === "send") return known.has(id!) ? { code: 0, stdout: "Queued.\n", stderr: "" } : missing;
@@ -61,7 +67,7 @@ function fakeT3() {
     await dispatchT3(db, opts(now));
     return decideAll(db, now);
   };
-  return { calls, known, archived, titles, state, opts, decideAll, through };
+  return { calls, known, archived, titles, listed, state, opts, decideAll, through };
 }
 
 describe("new conversations go to the triage thread", () => {
@@ -130,7 +136,21 @@ describe("new conversations go to the triage thread", () => {
     expect(triageRows(db).map((r) => r.triage_thread)).toEqual(["mcp:t1", "mcp:t2", "mcp:t4"]); // mcp:t3 is C1's new thread
   });
 
-  test("each turn lists the Slack threads still open, with the conversations they hold", async () => {
+  test("a new sidekick version starts a new triage thread the same day: an open one read the old how-to", async () => {
+    const db = freshDb();
+    const now = Date.now();
+    const t3 = fakeT3();
+    event(db, now, { ts: "100.000001" });
+    await dispatchT3(db, t3.opts(now));
+    expect(JSON.parse(getMeta(db, TRIAGE_META)!)).toMatchObject({ id: "mcp:t1", version: VERSION });
+    setMeta(db, TRIAGE_META, JSON.stringify({ ...JSON.parse(getMeta(db, TRIAGE_META)!), version: "0.0.1" }));
+    event(db, now, { ts: "200.000001", channel: "C2" });
+    await dispatchT3(db, t3.opts(now));
+    expect(triageRows(db).map((r) => r.triage_thread)).toEqual(["mcp:t1", "mcp:t2"]);
+    expect(t3.calls.at(-1)!.input).toStartWith("你是 Sidekick 的 Slack 分诊会话（");
+  });
+
+  test("each turn lists every thread open in the project, mine too, the most lately active first", async () => {
     const db = freshDb();
     const now = Date.now();
     const t3 = fakeT3();
@@ -139,14 +159,35 @@ describe("new conversations go to the triage thread", () => {
     await t3.through(db, now); // mcp:t1 triage, mcp:t2 and mcp:t3 for the two
     t3.archived.add("mcp:t3");
     t3.titles.set("mcp:t2", "Slack：Ann deploy check");
+    t3.listed.set("mcp:t2", { updatedAt: new Date(2026, 11, 17, 9, 5).toISOString() });
+    for (const [id, title, more] of [
+      ["local-mine", "Checkout widget rollout", { updatedAt: new Date(2026, 11, 17, 15, 54).toISOString(), pinned: true }],
+      ["local-done", "Checkout widget rollout", { updatedAt: new Date(2026, 11, 17, 16, 0).toISOString(), settled: true }],
+      ["local-sub", "a subagent", { parentThreadId: "local-mine" }],
+    ] as const) {
+      t3.known.add(id);
+      t3.titles.set(id, title);
+      t3.listed.set(id, more);
+    }
     event(db, now, { ts: "300.000001", channel: "C3" });
     t3.calls.length = 0;
     await dispatchT3(db, t3.opts(now));
     const turn = t3.calls.find((c) => c.args[1] === "send")!.input!;
-    const open = turn.slice(turn.indexOf("## 还开着的 Slack 会话"));
-    expect(open).toContain(`- mcp:t2「Slack：Ann deploy check」← ${threadKey("C1", "100.000001")}`);
-    expect(open).not.toContain("mcp:t3");
-    expect(open).not.toContain("mcp:t1"); // the triage thread is not a Slack thread
+    const open = turn.slice(turn.indexOf("## 开着的会话")).split("\n").slice(1);
+    expect(open).toEqual([
+      "- local-mine「Checkout widget rollout」（最近活动 12-17 15:54，置顶）", // one I started myself
+      `- mcp:t2「Slack：Ann deploy check」（最近活动 12-17 09:05） ← ${threadKey("C1", "100.000001")}`,
+    ]); // not the archived mcp:t3, the settled one, the subagent's, or the triage thread mcp:t1
+  });
+
+  test("T3 cannot list its threads: the turn still goes out, telling triage to list them itself", async () => {
+    const db = freshDb();
+    const now = Date.now();
+    const t3 = fakeT3();
+    t3.state.noList = true;
+    event(db, now, { ts: "100.000001" });
+    expect(await dispatchT3(db, t3.opts(now))).toMatchObject({ triaged: 1, failed: null });
+    expect(t3.calls.find((c) => c.args[1] === "start")!.input).toContain("（这次没读到：用 t3_thread_list 列本项目的会话");
   });
 
   test("a burst is one conversation, sent once it has gone quiet", async () => {
@@ -303,7 +344,7 @@ describe("conversations that have a thread", () => {
     t3.archived.add("mcp:t2");
     event(db, now, { thread_ts: "100.000001", ageSec: 60 });
     expect(await dispatchT3(db, t3.opts(now))).toMatchObject({ sent: 0, triaged: 1 });
-    expect(t3.calls.at(-1)!.input).toContain("之前由 T3 会话 mcp:t2 处理过（已归档）。");
+    expect(t3.calls.at(-1)!.input).toContain("原来管它的 T3 会话 mcp:t2 已归档。这不等于要新开");
     expect(triageRows(db).at(-1)!.previous).toBe("mcp:t2");
     t3.calls.length = 0;
     expect(await t3.decideAll(db, now)).toMatchObject({ started: 1 });

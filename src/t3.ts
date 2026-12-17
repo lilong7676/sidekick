@@ -7,10 +7,11 @@
 //
 //   triage                  a T3 thread of its own (one a day, "Slack 分诊 MM-DD"; plan §5) gets the new
 //                           conversations and decides with `sidekick route` (templates/t3-triage.md): to a
-//                           thread already on it (one I started myself, too: it can search them with
-//                           t3_thread_search, which the `t3` command cannot), a new thread, or no answer
+//                           thread already on it (one I started myself, too), a new thread, or no answer
 //                           needed. It only decides: the daemon hands over and remembers, as before. Each
-//                           turn lists the Slack threads still open, which a search by Slack ts misses.
+//                           turn lists every thread open in the project, not archived and not settled, with
+//                           the conversations sidekick handed each: t3_thread_search finds settled threads
+//                           as readily as open ones, and misses sidekick's by Slack ts (plan §5).
 //                           Undecided after TRIAGE_TIMEOUT_MS, a conversation gets a new thread anyway.
 //
 //   conversation → thread   t3_threads remembers which T3 thread a Slack conversation went to: a thread
@@ -38,7 +39,7 @@ import { claim, CLAIM_LOOKBACK_SEC, CLAIM_TTL_MS, eventLine, INBOX, INBOX_MAX_CO
 import { isClosing } from "./intake.ts";
 import { shellQuote } from "./runner.ts";
 import type { Me } from "./slack.ts";
-import { clip, HOME, runProcess, SELF } from "./util.ts";
+import { clip, HOME, runProcess, SELF, VERSION } from "./util.ts";
 
 /** The `t3` the T3 Code desktop app installs for this user. */
 export const T3_CLI = join(HOME, ".t3/bin/t3");
@@ -53,10 +54,13 @@ export const TRIAGE_TIMEOUT_MS = 10 * 60_000;
  * turn took 9 minutes (2026-12-17). If T3 no longer has it, the triage thread starts on the project's default.
  */
 export const TRIAGE_MODEL = ["--provider", "claudeAgent", "--model", "claude-sonnet-5-5"];
-/** meta: the triage thread new conversations go to, JSON {id, day}. */
+/**
+ * meta: the triage thread new conversations go to, JSON {id, day, version}. A new one starts each day, and
+ * with each sidekick version: a thread reads its how-to (desk-guide --triage) on its first turn only.
+ */
 export const TRIAGE_META = "t3.triage";
-/** A triage turn lists at most this many open Slack threads. */
-const TRIAGE_OPEN_MAX = 30;
+/** A triage turn lists at most this many open threads, the most lately active. */
+const TRIAGE_OPEN_MAX = 40;
 
 export interface T3Run { code: number | null; stdout: string; stderr: string }
 /** Runs `t3` with these arguments (and this stdin). Tests pass a fake. */
@@ -154,12 +158,24 @@ export function routedMessage(lines: string[], reason: string | null): string {
 
 /** A new conversation for the triage thread: its key (what `sidekick route` names), the archived thread that had it, its messages. */
 export interface TriageItem { conversation: string; previous: string | null; lines: string[] }
-/** A thread sidekick handed Slack conversations to that is still open in T3. */
-export interface OpenThread { threadId: string; title: string; conversations: string[] }
+/** A thread open in the workspace's T3 project, and the Slack conversations sidekick handed it. */
+export interface OpenThread { threadId: string; title: string; updatedAt: string | null; pinned: boolean; conversations: string[] }
+
+const pad2 = (n: number) => String(n).padStart(2, "0");
+/** An ISO time as local MM-DD HH:MM, or null. */
+const localTime = (iso: string | null) => {
+  const d = new Date(iso ?? "");
+  return Number.isNaN(d.getTime()) ? null : `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+};
+
+function openLine(th: OpenThread): string {
+  const notes = [localTime(th.updatedAt) && `最近活动 ${localTime(th.updatedAt)}`, th.pinned && "置顶"].filter(Boolean);
+  return `- ${th.threadId}「${th.title}」${notes.length ? `（${notes.join("，")}）` : ""}${th.conversations.length ? ` ← ${th.conversations.join("、")}` : ""}`;
+}
 
 /**
- * One turn for the triage thread: the new conversations, then the Slack threads still open, which it
- * cannot find by Slack ts with t3_thread_search. `day` on the first turn, which also tells it who it is.
+ * One turn for the triage thread: the new conversations, then the threads open in the project, which are
+ * all it may hand one to. `day` on the first turn, which also tells it who it is.
  */
 export function triageTurn(items: TriageItem[], open: OpenThread[] | null, day: string | null): string {
   const guide = `\`${[...SELF, "desk-guide", "--triage"].map(shellQuote).join(" ")}\``;
@@ -170,19 +186,24 @@ export function triageTurn(items: TriageItem[], open: OpenThread[] | null, day: 
     ...items.flatMap((it) => [
       "",
       `## 对话 ${it.conversation}`,
-      ...(it.previous ? [`之前由 T3 会话 ${it.previous} 处理过（已归档）。`] : []),
+      ...(it.previous ? [`原来管它的 T3 会话 ${it.previous} 已归档。这不等于要新开：照常在最后那张表里找在做这件事的会话。`] : []),
       ...it.lines,
     ]),
     "",
-    "## 还开着的 Slack 会话（Sidekick 派过的，最近派过的在前）",
+    "## 开着的会话（本项目里没归档、没标完成的全部会话，最近活动的在前；← 后面是 Sidekick 派给它的对话）",
     ...(open === null
-      ? ["（这次没读到，用 t3_thread_search 找）"]
-      : open.length ? open.map((th) => `- ${th.threadId}「${th.title}」← ${th.conversations.join("、")}`) : ["（没有）"]),
+      ? ["（这次没读到：用 t3_thread_list 列本项目的会话，标了完成（settled）的不算）"]
+      : open.length ? open.map(openLine) : ["（没有）"]),
   ].join("\n");
 }
 
-/** The open threads sidekick handed conversations to, latest first; null when `t3` cannot list them. */
-async function openSlackThreads(db: Database, exec: T3Exec, root: string): Promise<OpenThread[] | null> {
+interface ListedThread { threadId?: unknown; title?: unknown; updatedAt?: unknown; pinned?: unknown; settled?: unknown; parentThreadId?: unknown }
+
+/**
+ * The threads open in the project (`t3 thread list` leaves out archived ones; settled ones, subagent
+ * threads and the triage threads are left out here), most lately active first; null when `t3` cannot list them.
+ */
+async function openThreads(db: Database, exec: T3Exec, root: string): Promise<OpenThread[] | null> {
   const r = await exec(["thread", "list", "--project", root, "--json"]);
   if (r.code !== 0) return null;
   let listed: unknown;
@@ -192,20 +213,28 @@ async function openSlackThreads(db: Database, exec: T3Exec, root: string): Promi
     return null;
   }
   if (!Array.isArray(listed)) return null;
-  const titles = new Map<string, string>();
-  for (const th of listed as Array<{ threadId?: unknown; title?: unknown }>) {
-    if (typeof th.threadId === "string") titles.set(th.threadId, typeof th.title === "string" ? th.title : "");
-  }
-  const open = new Map<string, OpenThread>();
+  const triage = new Set((db.prepare("SELECT DISTINCT triage_thread FROM t3_triage").all() as Array<{ triage_thread: string }>).map((x) => x.triage_thread));
+  try {
+    const t = JSON.parse(getMeta(db, TRIAGE_META) ?? "null") as { id?: unknown } | null;
+    if (typeof t?.id === "string") triage.add(t.id);
+  } catch { /* no triage thread yet */ }
+  const held = new Map<string, string[]>();
   for (const row of db.prepare("SELECT conversation, thread_id FROM t3_threads ORDER BY sent_at DESC").all() as T3ThreadRow[]) {
-    const title = titles.get(row.thread_id);
-    if (title === undefined) continue; // archived or gone
-    if (!open.has(row.thread_id) && open.size >= TRIAGE_OPEN_MAX) continue;
-    const th = open.get(row.thread_id) ?? { threadId: row.thread_id, title, conversations: [] };
-    th.conversations.push(row.conversation);
-    open.set(row.thread_id, th);
+    held.set(row.thread_id, [...(held.get(row.thread_id) ?? []), row.conversation]);
   }
-  return [...open.values()];
+  const open: OpenThread[] = [];
+  for (const th of listed as ListedThread[]) {
+    if (typeof th.threadId !== "string" || th.settled === true || th.parentThreadId || triage.has(th.threadId)) continue;
+    open.push({
+      threadId: th.threadId,
+      title: typeof th.title === "string" ? th.title : "",
+      updatedAt: typeof th.updatedAt === "string" ? th.updatedAt : null,
+      pinned: th.pinned === true,
+      conversations: held.get(th.threadId) ?? [],
+    });
+  }
+  open.sort((a, b) => (b.updatedAt ?? "").localeCompare(a.updatedAt ?? ""));
+  return open.slice(0, TRIAGE_OPEN_MAX);
 }
 
 /**
@@ -240,11 +269,11 @@ const localDay = (now: number) => {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 };
 
-/** The triage thread new conversations go to today, if one started today. */
+/** The triage thread new conversations go to today, if one started today on this version. */
 function currentTriage(db: Database, day: string): string | null {
   try {
-    const t = JSON.parse(getMeta(db, TRIAGE_META) ?? "null") as { id?: unknown; day?: unknown } | null;
-    return t && t.day === day && typeof t.id === "string" ? t.id : null;
+    const t = JSON.parse(getMeta(db, TRIAGE_META) ?? "null") as { id?: unknown; day?: unknown; version?: unknown } | null;
+    return t && t.day === day && t.version === VERSION && typeof t.id === "string" ? t.id : null;
   } catch {
     return null;
   }
@@ -372,7 +401,7 @@ export async function dispatchT3(db: Database, o: T3Options): Promise<T3Tick> {
   if (!toTriage.length) return tick;
 
   const items = toTriage.map((b) => ({ conversation: b.conversation, previous: b.previous, lines: b.events.map((ev) => eventLine(o.me, ev)) }));
-  const open = await openSlackThreads(db, exec, o.root);
+  const open = await openThreads(db, exec, o.root);
   const day = localDay(now);
   let triage = currentTriage(db, day);
   if (triage) {
@@ -386,7 +415,7 @@ export async function dispatchT3(db: Database, o: T3Options): Promise<T3Tick> {
     if (typeof started === "object" && !t3Down(started)) started = await startThread(exec, o.root, title, triageTurn(items, open, day));
     if (typeof started === "object") return fail(started, []);
     triage = started;
-    setMeta(db, TRIAGE_META, JSON.stringify({ id: triage, day }));
+    setMeta(db, TRIAGE_META, JSON.stringify({ id: triage, day, version: VERSION }));
   }
   const add = db.prepare("INSERT INTO t3_triage (conversation, triage_thread, previous, sent_at) VALUES (?, ?, ?, ?)");
   const mark = db.prepare("UPDATE events SET delivered_to = ? WHERE id = ?");
