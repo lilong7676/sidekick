@@ -257,18 +257,6 @@ export function dmTarget(channel: string): DeskTarget | null {
 }
 
 /**
- * A session answers what it took up where this reply goes: in a DM anything taken up so far (one person,
- * one conversation, whichever message it answers under), elsewhere what was taken up in that thread.
- * Any mode: an approve-first draft is an answer too. The pickup reaction stays on these (pickup.ts).
- */
-export function markReplied(db: Database, target: Pick<DeskTarget, "channel" | "threadTs">, now = Date.now()): void {
-  const inThread = target.threadTs && !target.channel.startsWith("D");
-  db.prepare(`UPDATE events SET replied_at = ? WHERE source = 'slack' AND channel = ? AND replied_at IS NULL
-              AND delivered_at IS NOT NULL AND delivered_at <= ?${inThread ? " AND (ts = ? OR thread_ts = ?)" : ""}`)
-    .run(...([now, target.channel, now, ...(inThread ? [target.threadTs, target.threadTs] : [])] as never[]));
-}
-
-/**
  * A desktop session's reply, handed to the daemon as an approval already decided (`sidekick reply`; the
  * caller checks the mode). The session never sends: the daemon sends it like any approved reply
  * (approvals.ts processDecisions). Full mode (`approved` false): signed as unseen, and a copy to me.

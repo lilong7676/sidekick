@@ -1186,15 +1186,15 @@ function Settings({ state, focus, onBack, onLangChanged }: { state: State | null
           <Switch on={s.signReplies} disabled={busy} onChange={(on) => save("mode", { signReplies: on }, on ? t("之后的回复会带署名行。", "Replies from now on carry the signature line.") : t("之后的回复不带署名行。", "Replies from now on have no signature line."))} />
         </Row>
         <Row
-          label={t("接手时点表情", "Pickup reaction")}
-          hint={t("私信你、@你的消息，一被接手（Claude 桌面 app 的会话取走，或 sidekick 开始处理）就以你的名义点这个表情，让对方知道在处理了。thread 里没 @你的回复不点；一个对话只点一个，「谢谢」「好的」这类不点。", "A DM or @-mention of you gets this emoji from you as soon as it is taken up (a Claude desktop app session takes it, or sidekick starts on it), so the sender knows it is being worked on. Not on replies in a thread that do not @ you; one per conversation; none on a “thanks” or an “ok”.")}
+          label={t("确认要回时点表情", "Reaction when answering")}
+          hint={t("会话确认要回一条消息时（Claude 桌面 app 或 T3 Code 的会话跑 sidekick ack），或 sidekick 开始处理私信你、@你的消息时，以你的名义点这个表情，让对方知道在处理了。判断不用回的不点；一个对话只点一个，「谢谢」「好的」这类不点。", "When a session decides to answer a message (a Claude desktop app or T3 Code session runs sidekick ack), or sidekick starts on a DM or @-mention of you, it gets this emoji from you, so the sender knows it is being worked on. Nothing on what needs no answer; one per conversation; none on a “thanks” or an “ok”.")}
         >
           <Switch
             on={s.pickupReaction !== null}
             disabled={busy}
             onChange={(on) => {
               const emoji = s.defaults.pickupReaction ?? "eyes";
-              save("mode", { pickupReaction: on ? emoji : false }, on ? t(`之后接手的消息会点 :${emoji}:。`, `Messages taken up from now on get :${emoji}:.`) : t("之后接手的消息不点表情。", "Messages taken up from now on get no emoji."));
+              save("mode", { pickupReaction: on ? emoji : false }, on ? t(`之后要回的消息会点 :${emoji}:。`, `Messages to be answered get :${emoji}: from now on.`) : t("之后不点表情。", "No emoji from now on."));
             }}
           />
         </Row>
@@ -1203,7 +1203,7 @@ function Settings({ state, focus, onBack, onLangChanged }: { state: State | null
             <EmojiField
               value={s.pickupReaction}
               busy={busy}
-              onSave={(emoji) => save("mode", { pickupReaction: emoji }, t(`之后接手的消息会点 :${emoji}:。`, `Messages taken up from now on get :${emoji}:.`))}
+              onSave={(emoji) => save("mode", { pickupReaction: emoji }, t(`之后要回的消息会点 :${emoji}:。`, `Messages to be answered get :${emoji}: from now on.`))}
             />
           </Row>
         )}

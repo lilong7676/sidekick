@@ -519,16 +519,6 @@ export async function react(channel: string, ts: string, emoji: string): Promise
   }
 }
 
-/** Take my reaction off: the pickup reaction on a message a session let go unanswered (pickup.ts). Already gone is fine. */
-export async function unreact(channel: string, ts: string, emoji: string): Promise<void> {
-  try {
-    await slack(["messages", "unreact", "--channel-id", channel, "--timestamp", ts, "--emoji", emoji, "--json"]);
-  } catch (e) {
-    const err = e as SlackCliError;
-    if (!/no_reaction/.test(`${err.stdout ?? ""}${err.stderr ?? ""}${err.message}`)) throw e;
-  }
-}
-
 /** Post as me. Only called when executing a reply I approved (approvals.ts), never on the agent's behalf. */
 export async function sendMessage(channel: string, threadTs: string | null, text: string, blocks?: unknown[]): Promise<void> {
   const args = ["messages", "send", "--recipient-id", channel, "--message-file", "-", "--json"];

@@ -3,7 +3,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb, type EventRow, type T3ThreadRow, type WaiterRow } from "../src/db.ts";
-import { claim, CLAIM_TTL_MS, claimOf, INBOX, markReplied, threadKey } from "../src/desk.ts";
+import { claim, CLAIM_TTL_MS, claimOf, INBOX, threadKey } from "../src/desk.ts";
 import { claimForT3, conversationKey, dispatchT3, releaseT3Claims, renewT3Claims, T3_HOLD_MS, T3_PID, type T3Exec, type T3Options } from "../src/t3.ts";
 
 const freshDb = () => openDb(mkdtempSync(join(tmpdir(), "sidekick-t3-")));
@@ -23,16 +23,11 @@ const row = (db: Db, id: number) => db.prepare("SELECT * FROM events WHERE id = 
 const mapped = (db: Db, conversation: string) => db.prepare("SELECT * FROM t3_threads WHERE conversation = ?").get(conversation) as T3ThreadRow | null;
 const waiter = (db: Db, key: string) => db.prepare("SELECT * FROM waiters WHERE key = ?").get(key) as WaiterRow | null;
 
-/**
- * A T3 Code that starts threads mcp:t1, mcp:t2 …, knows them, and can be closed or have threads archived.
- * Each start or send is a run, over at once unless `busy` keeps the thread's latest run going.
- */
+/** A T3 Code that starts threads mcp:t1, mcp:t2 …, knows them, and can be closed or have threads archived. */
 function fakeT3() {
   const calls: Array<{ args: string[]; input?: string }> = [];
   const known = new Set<string>();
   const archived = new Set<string>();
-  const runs = new Map<string, number>();
-  const busy = new Set<string>();
   const state = { down: false, n: 0 };
   const exec: T3Exec = async (args, input) => {
     calls.push({ args, input });
@@ -42,23 +37,14 @@ function fakeT3() {
     if (sub === "start") {
       const tid = `mcp:t${++state.n}`;
       known.add(tid);
-      runs.set(tid, 1);
       return { code: 0, stdout: `${tid}\n`, stderr: "" };
     }
-    if (sub === "show") {
-      if (!known.has(id!)) return missing;
-      const thread = { threadId: id, archived: archived.has(id!), runCount: runs.get(id!) ?? 0, activeRunId: busy.has(id!) ? "run:x" : null, pendingRequestCount: 0 };
-      return { code: 0, stdout: JSON.stringify({ thread, messages: [] }), stderr: "" };
-    }
-    if (sub === "send") {
-      if (!known.has(id!)) return missing;
-      runs.set(id!, (runs.get(id!) ?? 0) + 1);
-      return { code: 0, stdout: "Queued.\n", stderr: "" };
-    }
+    if (sub === "show") return known.has(id!) ? { code: 0, stdout: JSON.stringify({ thread: { threadId: id, archived: archived.has(id!) }, messages: [] }), stderr: "" } : missing;
+    if (sub === "send") return known.has(id!) ? { code: 0, stdout: "Queued.\n", stderr: "" } : missing;
     return { code: 1, stdout: "", stderr: `unexpected ${args.join(" ")}` };
   };
   const opts = (now: number, more: Partial<T3Options> = {}): T3Options => ({ root: "/ws", me: ME, exec, now, dmMergeHours: 2, ...more });
-  return { calls, known, archived, busy, state, opts };
+  return { calls, known, archived, state, opts };
 }
 
 describe("handing Slack to T3 Code", () => {
@@ -68,7 +54,7 @@ describe("handing Slack to T3 Code", () => {
     const t3 = fakeT3();
     const id = event(db, now, { ts: "100.000001", text: "<@UME> can you check the deploy?" });
     const r = await dispatchT3(db, t3.opts(now));
-    expect(r).toEqual({ sent: 1, started: 1, failed: null, withdrawn: 0 });
+    expect(r).toEqual({ sent: 1, started: 1, failed: null });
     const [start] = t3.calls;
     expect(start!.args).toEqual(["thread", "start", "--title", "Slack：Ann <@UME> can you check the deploy?", "/ws", "-"]);
     expect(start!.input).toStartWith("你接到一个 Slack 对话（Sidekick 派来的）：按 skill slack-desk 的 thread 会话处理。");
@@ -88,11 +74,10 @@ describe("handing Slack to T3 Code", () => {
     const more = event(db, now, { thread_ts: "100.000001", ageSec: 60, text: "<@UME> any news?" });
     t3.calls.length = 0;
     const r = await dispatchT3(db, t3.opts(now));
-    expect(r).toEqual({ sent: 1, started: 0, failed: null, withdrawn: 0 });
-    // the first show sees the last turn is over; the second checks the thread before sending
-    expect(t3.calls.map((c) => c.args.slice(0, 3))).toEqual([["thread", "show", "mcp:t1"], ["thread", "show", "mcp:t1"], ["thread", "send", "mcp:t1"]]);
-    expect(t3.calls[2]!.input).toStartWith("这个 Slack 对话又有人找你");
-    expect(t3.calls[2]!.input).toContain("any news?");
+    expect(r).toEqual({ sent: 1, started: 0, failed: null });
+    expect(t3.calls.map((c) => c.args.slice(0, 3))).toEqual([["thread", "show", "mcp:t1"], ["thread", "send", "mcp:t1"]]);
+    expect(t3.calls[1]!.input).toStartWith("这个 Slack 对话又有人找你");
+    expect(t3.calls[1]!.input).toContain("any news?");
     expect(row(db, more).delivered_to).toBe(threadKey("C1", "100.000001"));
   });
 
@@ -117,7 +102,7 @@ describe("handing Slack to T3 Code", () => {
     t3.archived.add("mcp:t1");
     event(db, now, { thread_ts: "100.000001", ageSec: 60 });
     const r = await dispatchT3(db, t3.opts(now));
-    expect(r).toEqual({ sent: 1, started: 1, failed: null, withdrawn: 0 });
+    expect(r).toEqual({ sent: 1, started: 1, failed: null });
     expect(t3.calls.at(-1)!.args[1]).toBe("start");
     expect(t3.calls.at(-1)!.input).toContain("之前由 T3 会话 mcp:t1 处理过（已归档）");
     expect(mapped(db, threadKey("C1", "100.000001"))?.thread_id).toBe("mcp:t2");
@@ -143,7 +128,7 @@ describe("handing Slack to T3 Code", () => {
     await dispatchT3(db, t3.opts(t0));
     expect(mapped(db, "dm:D1")?.thread_id).toBe("mcp:t1");
     event(db, t0 + HOUR, { kind: "dm", channel: "D1", text: "still there?" });
-    expect(await dispatchT3(db, t3.opts(t0 + HOUR))).toEqual({ sent: 1, started: 0, failed: null, withdrawn: 0 });
+    expect(await dispatchT3(db, t3.opts(t0 + HOUR))).toEqual({ sent: 1, started: 0, failed: null });
     event(db, t0 + 4 * HOUR, { kind: "dm", channel: "D1", text: "new topic" });
     expect((await dispatchT3(db, t3.opts(t0 + 4 * HOUR))).started).toBe(1);
     expect(mapped(db, "dm:D1")?.thread_id).toBe("mcp:t2");
@@ -157,7 +142,7 @@ describe("handing Slack to T3 Code", () => {
     event(db, now, { kind: "dm", channel: "D1", ts: "100.000001", ageSec: 600 });
     await dispatchT3(db, t3.opts(now));
     event(db, now, { kind: "dm", channel: "D1", thread_ts: "100.000001", ageSec: 60 });
-    expect(await dispatchT3(db, t3.opts(now))).toEqual({ sent: 1, started: 0, failed: null, withdrawn: 0 });
+    expect(await dispatchT3(db, t3.opts(now))).toEqual({ sent: 1, started: 0, failed: null });
     expect(mapped(db, threadKey("D1", "100.000001"))?.thread_id).toBe("mcp:t1");
   });
 
@@ -224,7 +209,7 @@ describe("the Slack threads T3 holds", () => {
     await dispatchT3(db, t3.opts(t0));
     const later = t0 + 3 * T3_HOLD_MS;
     event(db, later, { thread_ts: "100.000001" });
-    expect(await dispatchT3(db, t3.opts(later))).toEqual({ sent: 1, started: 0, failed: null, withdrawn: 0 });
+    expect(await dispatchT3(db, t3.opts(later))).toEqual({ sent: 1, started: 0, failed: null });
     expect(waiter(db, threadKey("C1", "100.000001"))?.seen_at).toBe(later);
   });
 
@@ -245,89 +230,9 @@ describe("the Slack threads T3 holds", () => {
     claimForT3(db, [{ channel: "C2", root: "300.000001" }], "mcp:mine", { allReplies: true, now });
     expect(waiter(db, threadKey("C2", "300.000001"))).toMatchObject({ pid: T3_PID, all_replies: 1 });
     event(db, now, { kind: "reply", channel: "C2", thread_ts: "300.000001", text: "fyi, merged" });
-    expect(await dispatchT3(db, t3.opts(now))).toEqual({ sent: 1, started: 0, failed: null, withdrawn: 0 });
+    expect(await dispatchT3(db, t3.opts(now))).toEqual({ sent: 1, started: 0, failed: null });
     expect(t3.calls.at(-1)!.args.slice(0, 3)).toEqual(["thread", "send", "mcp:mine"]);
     expect(waiter(db, threadKey("C2", "300.000001"))?.all_replies).toBe(1); // a delivery keeps --all-replies
-  });
-});
-
-describe("the pickup reaction when a T3 turn is over", () => {
-  const EMOJI = "claude-logo-icon";
-  /** What reactPickedUp (pickup.ts) leaves on a message it put the emoji on. */
-  const reacted = (db: Db, id: number) => db.prepare("UPDATE events SET reacted_at = 1, reaction = ? WHERE id = ?").run(EMOJI, id);
-  const unreacts = () => {
-    const calls: string[] = [];
-    return { calls, fn: async (channel: string, ts: string, emoji: string) => { calls.push(`${channel} ${ts} ${emoji}`); } };
-  };
-
-  test("comes off what a finished turn left unanswered, and stays where it answered (a DM, its thread asked after)", async () => {
-    const db = freshDb();
-    const now = Date.now();
-    const t3 = fakeT3();
-    const un = unreacts();
-    const ask = event(db, now, { kind: "dm", channel: "D1", ts: "100.000001", text: "was the handover passed to you?" });
-    await dispatchT3(db, t3.opts(now, { unreact: un.fn }));
-    reacted(db, ask);
-    markReplied(db, { channel: "D1", threadTs: "100.000001" }, now); // the turn answered in the message's thread
-    const ok = event(db, now, { kind: "dm", channel: "D1", thread_ts: "100.000001", text: "好的，没事我问问其他人" });
-    expect(await dispatchT3(db, t3.opts(now, { unreact: un.fn }))).toEqual({ sent: 1, started: 0, failed: null, withdrawn: 0 });
-    expect(t3.calls.at(-1)!.args.slice(0, 3)).toEqual(["thread", "send", "mcp:t1"]); // via the DM's thread
-    reacted(db, ok);
-    expect(mapped(db, threadKey("D1", "100.000001"))?.turn_from).toBe(1);
-    // that turn ended without a reply: the emoji comes off the follow-up, not off what was answered
-    expect((await dispatchT3(db, t3.opts(now, { unreact: un.fn }))).withdrawn).toBe(1);
-    expect(un.calls).toEqual([`D1 ${row(db, ok).ts} ${EMOJI}`]);
-    expect([row(db, ok).reaction, row(db, ask).reaction]).toEqual([null, EMOJI]);
-    expect(mapped(db, threadKey("D1", "100.000001"))?.turn_from).toBeNull();
-    expect((await dispatchT3(db, t3.opts(now, { unreact: un.fn }))).withdrawn).toBe(0); // once only
-  });
-
-  test("stays while the turn runs, and when it answers in approve-first (a draft)", async () => {
-    const db = freshDb();
-    const now = Date.now();
-    const t3 = fakeT3();
-    const un = unreacts();
-    const id = event(db, now, { ts: "200.000001", text: "<@UME> can you review?" });
-    await dispatchT3(db, t3.opts(now, { unreact: un.fn }));
-    reacted(db, id);
-    t3.busy.add("mcp:t1");
-    await dispatchT3(db, t3.opts(now, { unreact: un.fn }));
-    expect(mapped(db, threadKey("C1", "200.000001"))?.turn_from).toBe(0);
-    markReplied(db, { channel: "C1", threadTs: "200.000001" }, now); // `sidekick reply`, exit 2: drafted
-    t3.busy.delete("mcp:t1");
-    await dispatchT3(db, t3.opts(now, { unreact: un.fn }));
-    expect(un.calls).toEqual([]);
-    expect(row(db, id).reaction).toBe(EMOJI);
-    expect(mapped(db, threadKey("C1", "200.000001"))?.turn_from).toBeNull();
-  });
-
-  test("a reply in another thread of the channel is not an answer; an archived thread's turn is over", async () => {
-    const db = freshDb();
-    const now = Date.now();
-    const t3 = fakeT3();
-    const un = unreacts();
-    const id = event(db, now, { ts: "300.000001" });
-    await dispatchT3(db, t3.opts(now, { unreact: un.fn }));
-    reacted(db, id);
-    t3.busy.add("mcp:t1");
-    markReplied(db, { channel: "C1", threadTs: "999.000001" }, now);
-    t3.archived.add("mcp:t1");
-    await dispatchT3(db, t3.opts(now, { unreact: un.fn }));
-    expect(un.calls).toEqual([`C1 300.000001 ${EMOJI}`]);
-  });
-
-  test("T3 not running: nothing is decided, the emoji stays", async () => {
-    const db = freshDb();
-    const now = Date.now();
-    const t3 = fakeT3();
-    const un = unreacts();
-    const id = event(db, now, { ts: "400.000001" });
-    await dispatchT3(db, t3.opts(now, { unreact: un.fn }));
-    reacted(db, id);
-    t3.state.down = true;
-    const r = await dispatchT3(db, t3.opts(now, { unreact: un.fn }));
-    expect([r.withdrawn, un.calls.length, row(db, id).reaction]).toEqual([0, 0, EMOJI]);
-    expect(mapped(db, threadKey("C1", "400.000001"))?.turn_from).toBe(0);
   });
 });
 

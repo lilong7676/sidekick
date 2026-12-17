@@ -37,12 +37,10 @@ export interface EventRow {
    * (slack.ts pickThreadMessages).
    */
   addressed: string | null;
+  /** When a session said it will answer this message (`sidekick ack`): the pickup reaction goes on (pickup.ts). */
+  acked_at: number | null;
   /** When the pickup reaction was tried on it (pickup.ts), whether or not it went through. */
   reacted_at: number | null;
-  /** The pickup emoji now on it: put there by the daemon, not yet taken off (pickup.ts). */
-  reaction: string | null;
-  /** When a session's `sidekick reply` answered its conversation after it was taken up, in any mode (desk.ts markReplied). */
-  replied_at: number | null;
 }
 
 /** In `addressed`: my message opens the thread (alone or with the ones I sent right after it), so any reply answers me. */
@@ -75,8 +73,6 @@ export interface T3ThreadRow {
   created_at: number;
   /** The last time a message of the conversation went to the thread. */
   sent_at: number;
-  /** The thread's run count before the last hand-off; null once a later run has been seen to end (t3.ts). */
-  turn_from: number | null;
 }
 
 export interface TaskRow {
@@ -238,8 +234,7 @@ export function openDb(stateDir: string): Database {
       conversation TEXT PRIMARY KEY,
       thread_id    TEXT NOT NULL,
       created_at   INTEGER NOT NULL,
-      sent_at      INTEGER NOT NULL,
-      turn_from    INTEGER
+      sent_at      INTEGER NOT NULL
     );
   `);
   const eventColumns = (db.prepare("PRAGMA table_info(events)").all() as Array<{ name: string }>).map((c) => c.name);
@@ -247,10 +242,7 @@ export function openDb(stateDir: string): Database {
   if (!eventColumns.includes("delivered_to")) db.exec("ALTER TABLE events ADD COLUMN delivered_to TEXT");
   if (!eventColumns.includes("addressed")) db.exec("ALTER TABLE events ADD COLUMN addressed TEXT");
   if (!eventColumns.includes("reacted_at")) db.exec("ALTER TABLE events ADD COLUMN reacted_at INTEGER");
-  if (!eventColumns.includes("reaction")) db.exec("ALTER TABLE events ADD COLUMN reaction TEXT");
-  if (!eventColumns.includes("replied_at")) db.exec("ALTER TABLE events ADD COLUMN replied_at INTEGER");
-  const t3Columns = (db.prepare("PRAGMA table_info(t3_threads)").all() as Array<{ name: string }>).map((c) => c.name);
-  if (!t3Columns.includes("turn_from")) db.exec("ALTER TABLE t3_threads ADD COLUMN turn_from INTEGER");
+  if (!eventColumns.includes("acked_at")) db.exec("ALTER TABLE events ADD COLUMN acked_at INTEGER");
   // Columns added after the first release: CREATE TABLE IF NOT EXISTS leaves an older ledger without them.
   const taskColumns = (db.prepare("PRAGMA table_info(tasks)").all() as Array<{ name: string }>).map((c) => c.name);
   for (const col of ["handed_off_at", "not_before", "muted_at"]) {

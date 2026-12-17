@@ -14,12 +14,13 @@ import { addManualTask, cancel, deleteTask, handback, takeover } from "./queries
 import { shellQuote } from "./runner.ts";
 import { cachedMe, collectSlack, draftById, parsePermalink } from "./slack.ts";
 import { inboxSkip, intakeSlack, isClosing } from "./intake.ts";
-import { claim, CLAIM_LOOKBACK_SEC, deskGuide, deskReply, type DeskTarget, dmTarget, eventLine, INBOX, INBOX_MAX_CONVERSATIONS, markReplied, poll, type Poll, release, REPLY_WAIT_MS, threadKey, threadTarget, WAIT_POLL_MS } from "./desk.ts";
+import { claim, CLAIM_LOOKBACK_SEC, deskGuide, deskReply, type DeskTarget, dmTarget, eventLine, INBOX, INBOX_MAX_CONVERSATIONS, poll, type Poll, release, REPLY_WAIT_MS, threadKey, threadTarget, WAIT_POLL_MS } from "./desk.ts";
 import { claimForT3 } from "./t3.ts";
+import { acknowledge } from "./pickup.ts";
 import { startTaskRun } from "./handle.ts";
 import { clip, log, setLogDir, VERSION } from "./util.ts";
 import { setLang, t } from "./i18n.ts";
-import { effectiveMode, loadSettings, uiLang } from "./settings.ts";
+import { effectiveMode, loadSettings, pickupEmoji, uiLang } from "./settings.ts";
 
 const argv = process.argv.slice(2);
 const cmd = argv[0];
@@ -69,6 +70,7 @@ const help = () => t(`sidekick — 本机的 agent 调度器
   sidekick release --thread <链接>     放开 thread：之后的消息回到 inbox 或 sidekick
   sidekick reply --permalink <链接> --text-file <文件> [--commits <替你承诺了什么>] [--todo <要你本人做的事>] [--alt-file <没发的候选> …]   桌面会话交回复，回到那条消息的 thread（私信主界面用 --recipient-id <私信 id>）：全托管时由 daemon 发出（带署名，私信你一份，附上承诺、待办和没发的候选），退出 0；半托管不发，退出 2，照常起草等你确认
   sidekick reply --approved --draft-id <草稿 id>   你在桌面会话里批准了草稿：由 daemon 发出，带「approved by me」署名（关了署名就原样发草稿），不看托管模式
+  sidekick ack --permalink <链接>      桌面或 T3 的会话确认要回这条消息：daemon 以你的名义给它点表情（设置 → 回复方式 → 确认要回时点表情），让对方知道在处理了；不回的不点
   sidekick desk-guide                  Claude 桌面 app 的会话怎么用上面这几条命令（工作区的 skill slack-desk 让会话先跑它）；在 T3 Code 的会话里跑，打印 T3 的用法
   sidekick doctor                      体检：每一项不通过都给出修法（菜单栏面板 → 设置 → 诊断 是同一套）
   sidekick --version                   版本号
@@ -93,6 +95,7 @@ const help = () => t(`sidekick — 本机的 agent 调度器
   sidekick release --thread <link>     Let go of a thread: its messages go back to the inbox or sidekick
   sidekick reply --permalink <link> --text-file <file> [--commits <what it promises for you>] [--todo <what is on you>] [--alt-file <a candidate not sent> …]   A desktop session hands over a reply, in that message's thread (a DM's main view: --recipient-id <DM id>): in Full auto the daemon sends it (signed, with a copy DMed to you that names the promise, your to-do and the candidates not sent), exit 0; in Approve first nothing is sent, exit 2, and the session drafts it for you as before
   sidekick reply --approved --draft-id <draft id>   You approved the draft in the desktop session: the daemon sends it, signed "approved by me" (the draft as is when signing is off), whatever the mode
+  sidekick ack --permalink <link>      A desktop or T3 session will answer this message: the daemon reacts to it as you (Settings → Replies → Reaction when it will answer), so the writer knows it is being handled; nothing is put on what goes unanswered
   sidekick desk-guide                  How a Claude desktop app session uses the commands above (the workspace's skill slack-desk has the session run it first); run in a T3 Code thread, the T3 how-to
   sidekick doctor                      Diagnostics: every failing check says how to fix it (same as menu bar panel → Settings → Diagnostics)
   sidekick --version                   Version
@@ -290,6 +293,24 @@ async function main(): Promise<void> {
     case "reply":
       return replyFromDesk();
 
+    case "ack": {
+      const link = parsePermalink(flag("permalink") ?? "");
+      if (!link) throw new Error(t("用法：sidekick ack --permalink <要回的那条消息的链接>", "Usage: sidekick ack --permalink <link to the message you will answer>"));
+      const { profile, db } = ctx();
+      const r = acknowledge(db, link.channel, link.ts);
+      const emoji = pickupEmoji(loadSettings(), profile.slack.pickupReaction);
+      if (r === "unknown") {
+        console.error(t(
+          "Sidekick 的账本里没有这条消息（它只记私信使用者、@使用者和认领的 thread 里的回复），没点表情。照常处理，不用重试。",
+          "Sidekick's ledger does not have this message (it keeps DMs to the user, @-mentions of the user and replies in claimed threads); no emoji. Carry on; no need to retry.",
+        ));
+        process.exitCode = 1;
+      } else if (!emoji) console.log(t("面板里关了表情，不点。照常处理。", "The reaction is turned off in the panel; no emoji. Carry on."));
+      else if (r === "already") console.log(t("这条已经确认过要回，不用再跑。", "This message was already acknowledged; no need to run it again."));
+      else console.log(t(`已记下：Sidekick 马上以使用者的名义给这条消息点 :${emoji}:。`, `Noted: sidekick puts :${emoji}: on this message as the user in a moment.`));
+      return;
+    }
+
     case "desk-guide":
       return void process.stdout.write(deskGuide());
 
@@ -471,13 +492,12 @@ async function replyFromDesk(): Promise<void> {
     text = readFileSync(file, "utf8").trim();
   }
   if (!text) throw new Error(t("回复是空的", "The reply is empty"));
-  const { db } = ctx();
-  markReplied(db, target); // drafted or sent, it is answered: the pickup reaction stays (pickup.ts)
   if (!approved && effectiveMode(loadSettings()).mode !== "full") {
     console.log(t("半托管：没有发。照常起草，等使用者确认后再发。", "Approve first: not sent. Draft the reply and send it once the user agrees."));
     process.exitCode = 2;
     return;
   }
+  const { db } = ctx();
   const notes = replyNotes({ commits: flag("commits"), todo: flag("todo"), alternatives: flags("alt-file").map((f) => readFileSync(f, "utf8")) });
   const id = deskReply(db, target, text, Date.now(), approved ? { approved, draftId, blocks } : { notes });
   const state = () => db.prepare("SELECT status, result FROM approvals WHERE id = ?").get(id) as Pick<ApprovalRow, "status" | "result">;

@@ -5,7 +5,7 @@ slack:
   enabled: true
   pollMinutes: 5
   contextMessages: 50
-  # 接手一条消息时点的表情（不带冒号；工作区自建的也行），让对方知道在处理了；null 不点
+  # 确认要回一条消息时点的表情（不带冒号；工作区自建的也行），让对方知道在处理了；null 不点
   pickupReaction: eyes
 
 # 每条私信、@ 你的消息，交给它处理：一个任务一个会话

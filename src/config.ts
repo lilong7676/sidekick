@@ -29,8 +29,8 @@ const ProfileSchema = z.object({
     pollMinutes: z.number().positive().default(5),
     contextMessages: z.number().int().positive().default(50),
     /**
-     * Emoji (name without colons; a custom one of the workspace works) put on a message the moment a
-     * session takes it up, so whoever wrote it knows it is being worked on (pickup.ts). null: none.
+     * Emoji (name without colons; a custom one of the workspace works) put on a message once it is to be
+     * answered, so whoever wrote it knows it is being worked on (pickup.ts). null: none.
      */
     pickupReaction: z.string().regex(EMOJI_NAME, "an emoji name such as eyes, without colons").nullable().default("eyes"),
   }),

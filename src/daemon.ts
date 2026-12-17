@@ -359,7 +359,6 @@ export async function runDaemon(profiles: Profile[], opts: DaemonOptions = {}): 
           if (s === first && slackOn(profile)) {
             const r = await dispatchT3(db, { root: profile.root, me: cachedMe(db), dmMergeHours: settings.dmMergeHours, skip: inboxSkip() });
             if (r.sent) log(`t3: handed ${r.sent} conversation(s) to T3 Code, ${r.started} in new thread(s)`);
-            if (r.withdrawn) log(`t3: took the pickup reaction off ${r.withdrawn} message(s) a finished turn left unanswered`);
             const failure = r.failed ? (r.failed.down ? "T3 Code is not running" : r.failed.error) : null;
             if (failure !== t3Failure) log(failure ? `t3: handing over stopped: ${failure}` : "t3: handing over works again");
             t3Failure = failure;
@@ -392,7 +391,7 @@ export async function runDaemon(profiles: Profile[], opts: DaemonOptions = {}): 
           macos: (settings.notifyMacos ?? profile.notify.macos) && Date.now() - lastClient > 60_000,
           slack: !opts.noSlack && (settings.notifySlackDm ?? profile.notify.slackSelfDm),
         };
-        // Whoever is waiting sees their message was taken up (pickup.ts); it never holds up the rest.
+        // Whoever is waiting sees their message will be answered (pickup.ts); it never holds up the rest.
         if (slackOn(profile)) await reactPickedUp(db, pickupEmoji(settings, profile.slack.pickupReaction)).catch((e) => log(`pickup: ${String(e).slice(0, 200)}`));
         await processDecisions(db, (id) => running.has(id), undefined, async (a, text) => {
           // Full mode said something on my behalf: always tell me what, so I can follow up.
