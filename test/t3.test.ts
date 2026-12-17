@@ -2,10 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { getMeta, openDb, setMeta, type EventRow, type T3ThreadRow, type T3TriageRow, type WaiterRow } from "../src/db.ts";
+import { getMeta, openDb, setMeta, type EventRow, type FeedbackRow, type T3ThreadRow, type T3TriageRow, type WaiterRow } from "../src/db.ts";
 import { claim, CLAIM_TTL_MS, claimOf, INBOX, threadKey } from "../src/desk.ts";
 import { VERSION } from "../src/util.ts";
-import { claimForT3, conversationKey, dispatchT3, releaseT3Claims, renewT3Claims, route, T3_HOLD_MS, T3_PID, TRIAGE_META, TRIAGE_MODEL, TRIAGE_TIMEOUT_MS, type T3Exec, type T3Options } from "../src/t3.ts";
+import { claimForT3, conversationKey, dispatchT3, feedback, releaseT3Claims, renewT3Claims, route, T3_HOLD_MS, T3_PID, TRIAGE_META, TRIAGE_MODEL, TRIAGE_TIMEOUT_MS, type T3Exec, type T3Options } from "../src/t3.ts";
 
 const freshDb = () => openDb(mkdtempSync(join(tmpdir(), "sidekick-t3-")));
 type Db = ReturnType<typeof openDb>;
@@ -501,5 +501,142 @@ describe("conversationKey", () => {
     expect(conversationKey({ kind: "mention", channel: "C1", ts: "2.2", thread_ts: null })).toBe(threadKey("C1", "2.2"));
     expect(conversationKey({ kind: "dm", channel: "D1", ts: "2.2", thread_ts: null })).toBe("dm:D1");
     expect(conversationKey({ kind: "dm", channel: "D1", ts: "2.2", thread_ts: "1.1" })).toBe(threadKey("D1", "1.1"));
+  });
+});
+
+describe("where each message went", () => {
+  test("each event keeps the thread it went to: straight, as triage decided, a new one, or none when skipped", async () => {
+    const db = freshDb();
+    const now = Date.now();
+    const t3 = fakeT3();
+    const a = event(db, now, { ts: "100.000001", ageSec: 600 });
+    await t3.through(db, now); // mcp:t1 triage, mcp:t2 for C1
+    expect(row(db, a).t3_thread).toBe("mcp:t2");
+    const reply = event(db, now, { thread_ts: "100.000001", ageSec: 300 });
+    await dispatchT3(db, t3.opts(now));
+    expect(row(db, reply).t3_thread).toBe("mcp:t2"); // straight to the conversation's thread
+    const b = event(db, now, { ts: "200.000001", channel: "C2", ageSec: 300 });
+    const c = event(db, now, { ts: "300.000001", channel: "C3", ageSec: 300 });
+    await dispatchT3(db, t3.opts(now));
+    const [rb, rc] = triageRows(db).slice(-2);
+    expect(route(db, rb!.conversation, "mcp:t1", { decision: "to", target: "mcp:t2", reason: "same deploy" }, now)).toBe("noted");
+    expect(route(db, rc!.conversation, "mcp:t1", { decision: "skip", reason: "thanks" }, now)).toBe("noted");
+    await dispatchT3(db, t3.opts(now));
+    expect(row(db, b).t3_thread).toBe("mcp:t2");
+    expect(row(db, c).t3_thread).toBeNull();
+    t3.archived.add("mcp:t2");
+    const d = event(db, now, { ts: "400.000001", channel: "C4", ageSec: 300 });
+    await dispatchT3(db, t3.opts(now));
+    await t3.decideAll(db, now, { decision: "to", target: "mcp:t2", reason: "same deploy" });
+    expect(row(db, d).t3_thread).toBe("mcp:t3"); // its target archived: the new thread it got instead
+  });
+
+  test("handed nowhere because T3 is closed: no thread kept", async () => {
+    const db = freshDb();
+    const now = Date.now();
+    const t3 = fakeT3();
+    const a = event(db, now, { ts: "100.000001", ageSec: 600 });
+    await t3.through(db, now);
+    t3.state.down = true;
+    const reply = event(db, now, { thread_ts: "100.000001", ageSec: 300 });
+    await dispatchT3(db, t3.opts(now));
+    expect(row(db, a).t3_thread).toBe("mcp:t2");
+    expect(row(db, reply).t3_thread).toBeNull();
+  });
+});
+
+describe("sidekick feedback", () => {
+  const link = (channel: string, ts: string, threadTs: string | null = null) =>
+    ({ url: `https://acme.slack.com/archives/${channel}/p${ts.replace(".", "")}`, channel, ts, threadTs });
+  const kept = (db: Db) => db.prepare("SELECT * FROM feedback ORDER BY id").all() as FeedbackRow[];
+
+  test("expecting an open thread: kept with where it went, and the conversation moves there now", async () => {
+    const db = freshDb();
+    const now = Date.now();
+    const t3 = fakeT3();
+    const a = event(db, now, { ts: "100.000001", ageSec: 600, text: "<@UME> claim amount with shipping?" });
+    await t3.through(db, now); // mcp:t2, the wrong one
+    t3.known.add("local-mine");
+    t3.calls.length = 0;
+    const r = await feedback(db, { link: link("C1", "100.000001"), note: "该给需求会话", expected: "local-mine", by: "mcp:t9", me: ME, exec: t3.opts(now).exec, now });
+    expect(r).toMatchObject({ move: "moved" });
+    expect(kept(db)).toEqual([{ id: 1, created_at: now, conversation: threadKey("C1", "100.000001"), event_id: a, went_to: "mcp:t2", expected: "local-mine", note: "该给需求会话", moved_at: now, by_thread: "mcp:t9" }]);
+    const sent = t3.calls.find((c) => c.args[1] === "send")!;
+    expect(sent.args[2]).toBe("local-mine");
+    expect(sent.input).toStartWith("Sidekick 按使用者的纠正，把一个 Slack 对话改交给本会话（该给需求会话）。");
+    expect(sent.input).toContain("claim amount with shipping?");
+    expect(mapped(db, threadKey("C1", "100.000001"))?.thread_id).toBe("local-mine");
+    expect(waiter(db, threadKey("C1", "100.000001"))?.pid).toBe(T3_PID);
+    const reply = event(db, now, { thread_ts: "100.000001", ageSec: 300 });
+    await dispatchT3(db, t3.opts(now));
+    expect(row(db, reply).t3_thread).toBe("local-mine"); // what comes next follows it
+  });
+
+  test("expecting new or skip, or nothing: only kept", async () => {
+    const db = freshDb();
+    const now = Date.now();
+    const t3 = fakeT3();
+    event(db, now, { ts: "100.000001", ageSec: 600 });
+    await t3.through(db, now);
+    t3.calls.length = 0;
+    for (const expected of ["new", "skip", null]) {
+      expect(await feedback(db, { link: link("C1", "100.000001"), note: "x", expected, by: null, me: ME, exec: t3.opts(now).exec, now })).toMatchObject({ move: null });
+    }
+    expect(kept(db).map((f) => [f.expected, f.went_to, f.moved_at])).toEqual([["new", "mcp:t2", null], ["skip", "mcp:t2", null], [null, "mcp:t2", null]]);
+    expect(t3.calls).toEqual([]);
+    expect(mapped(db, threadKey("C1", "100.000001"))?.thread_id).toBe("mcp:t2");
+  });
+
+  test("expecting a thread archived or gone, or the one it already goes to: kept, not moved", async () => {
+    const db = freshDb();
+    const now = Date.now();
+    const t3 = fakeT3();
+    event(db, now, { ts: "100.000001", ageSec: 600 });
+    await t3.through(db, now);
+    const exec = t3.opts(now).exec;
+    expect(await feedback(db, { link: link("C1", "100.000001"), note: "x", expected: "local-gone", by: null, me: ME, exec, now })).toMatchObject({ move: "closed" });
+    expect(await feedback(db, { link: link("C1", "100.000001"), note: "x", expected: "mcp:t2", by: null, me: ME, exec, now })).toMatchObject({ move: "already" });
+    expect(kept(db)).toHaveLength(2);
+    expect(mapped(db, threadKey("C1", "100.000001"))?.thread_id).toBe("mcp:t2");
+  });
+
+  test("T3 closed while moving: nothing kept, so it can simply be run again", async () => {
+    const db = freshDb();
+    const now = Date.now();
+    const t3 = fakeT3();
+    event(db, now, { ts: "100.000001", ageSec: 600 });
+    await t3.through(db, now);
+    t3.state.down = true;
+    expect(await feedback(db, { link: link("C1", "100.000001"), note: "x", expected: "local-mine", by: null, me: ME, exec: t3.opts(now).exec, now })).toHaveProperty("down");
+    expect(kept(db)).toEqual([]);
+  });
+
+  test("a message triage skipped went nowhere, even if an archived thread had its conversation", async () => {
+    const db = freshDb();
+    const now = Date.now();
+    const t3 = fakeT3();
+    event(db, now, { ts: "100.000001", ageSec: 600 });
+    await t3.through(db, now);
+    t3.archived.add("mcp:t2");
+    const reply = event(db, now, { thread_ts: "100.000001", ageSec: 300 });
+    await dispatchT3(db, t3.opts(now));
+    await t3.decideAll(db, now, { decision: "skip", reason: "thanks" });
+    await feedback(db, { link: link("C1", row(db, reply).ts!, "100.000001"), note: "要回的", expected: "new", by: null, me: ME, exec: t3.opts(now).exec, now });
+    expect(kept(db)[0]).toMatchObject({ event_id: reply, went_to: null, expected: "new" });
+  });
+
+  test("a message the ledger lacks: the conversation comes from the link", async () => {
+    const db = freshDb();
+    const now = Date.now();
+    const t3 = fakeT3();
+    const exec = t3.opts(now).exec;
+    await feedback(db, { link: link("D9", "500.000001"), note: "x", expected: null, by: null, me: ME, exec, now });
+    await feedback(db, { link: link("C9", "600.000002", "600.000001"), note: "x", expected: null, by: null, me: ME, exec, now });
+    await feedback(db, { link: link("C9", "700.000001"), note: "x", expected: null, by: null, me: ME, exec, now });
+    expect(kept(db).map((f) => [f.conversation, f.event_id, f.went_to])).toEqual([
+      ["dm:D9", null, null],
+      [threadKey("C9", "600.000001"), null, null],
+      [threadKey("C9", "700.000001"), null, null],
+    ]);
   });
 });

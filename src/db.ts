@@ -42,6 +42,11 @@ export interface EventRow {
   acked_at: number | null;
   /** When the pickup reaction was tried on it (pickup.ts), whether or not it went through. */
   reacted_at: number | null;
+  /**
+   * Handler t3: the T3 thread it was handed to, once that went through (t3.ts): straight to the
+   * conversation's thread, or as the triage thread decided. Null when it went nowhere ("skip").
+   */
+  t3_thread: string | null;
 }
 
 /** In `addressed`: my message opens the thread (alone or with the ones I sent right after it), so any reply answers me. */
@@ -89,11 +94,30 @@ export interface T3TriageRow {
   /** "to" (target, an open thread), "new", "skip", or "timeout" (no decision in time: a new thread). Null until then. */
   decision: string | null;
   target: string | null;
-  /** The triage thread's evidence for "to", or why "skip" needs no answer. */
+  /** The triage thread's evidence for "to", the threads it compared for "new", or why "skip" needs no answer. */
   reason: string | null;
   decided_at: number | null;
   /** When the daemon carried the decision out. */
   done_at: number | null;
+}
+
+/** `sidekick feedback`: where I say a conversation should have gone, or what went wrong (handler t3, t3.ts). */
+export interface FeedbackRow {
+  id: number;
+  created_at: number;
+  /** As in t3_threads. */
+  conversation: string;
+  /** The message the link names, if the ledger has it. */
+  event_id: number | null;
+  /** The T3 thread it had gone to (events.t3_thread, else the conversation's thread then). */
+  went_to: string | null;
+  /** A T3 thread id, "new", "skip", or null when the note is about something else. */
+  expected: string | null;
+  note: string;
+  /** When the conversation moved to the expected thread. */
+  moved_at: number | null;
+  /** The T3 thread that ran the command (T3CODE_THREAD_ID). */
+  by_thread: string | null;
 }
 
 export interface TaskRow {
@@ -271,6 +295,18 @@ export function openDb(stateDir: string): Database {
       done_at       INTEGER
     );
     CREATE INDEX IF NOT EXISTS idx_t3_triage_open ON t3_triage(done_at, conversation);
+
+    CREATE TABLE IF NOT EXISTS feedback (
+      id           INTEGER PRIMARY KEY AUTOINCREMENT,
+      created_at   INTEGER NOT NULL,
+      conversation TEXT NOT NULL,
+      event_id     INTEGER,
+      went_to      TEXT,
+      expected     TEXT,
+      note         TEXT NOT NULL,
+      moved_at     INTEGER,
+      by_thread    TEXT
+    );
   `);
   const eventColumns = (db.prepare("PRAGMA table_info(events)").all() as Array<{ name: string }>).map((c) => c.name);
   if (!eventColumns.includes("delivered_at")) db.exec("ALTER TABLE events ADD COLUMN delivered_at INTEGER");
@@ -278,6 +314,7 @@ export function openDb(stateDir: string): Database {
   if (!eventColumns.includes("addressed")) db.exec("ALTER TABLE events ADD COLUMN addressed TEXT");
   if (!eventColumns.includes("reacted_at")) db.exec("ALTER TABLE events ADD COLUMN reacted_at INTEGER");
   if (!eventColumns.includes("acked_at")) db.exec("ALTER TABLE events ADD COLUMN acked_at INTEGER");
+  if (!eventColumns.includes("t3_thread")) db.exec("ALTER TABLE events ADD COLUMN t3_thread TEXT");
   // Columns added after the first release: CREATE TABLE IF NOT EXISTS leaves an older ledger without them.
   const taskColumns = (db.prepare("PRAGMA table_info(tasks)").all() as Array<{ name: string }>).map((c) => c.name);
   for (const col of ["handed_off_at", "not_before", "muted_at"]) {

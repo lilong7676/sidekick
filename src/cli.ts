@@ -15,7 +15,7 @@ import { shellQuote } from "./runner.ts";
 import { cachedMe, collectSlack, draftById, parsePermalink } from "./slack.ts";
 import { inboxSkip, intakeSlack, isClosing } from "./intake.ts";
 import { claim, CLAIM_LOOKBACK_SEC, deskGuide, deskReply, type DeskTarget, dmTarget, eventLine, INBOX, INBOX_MAX_CONVERSATIONS, poll, type Poll, release, REPLY_WAIT_MS, threadKey, threadTarget, WAIT_POLL_MS } from "./desk.ts";
-import { claimForT3, route, TRIAGE_TIMEOUT_MS } from "./t3.ts";
+import { claimForT3, feedback, route, TRIAGE_TIMEOUT_MS } from "./t3.ts";
 import { acknowledge } from "./pickup.ts";
 import { startTaskRun } from "./handle.ts";
 import { clip, log, setLogDir, VERSION } from "./util.ts";
@@ -73,6 +73,7 @@ const help = () => t(`sidekick — 本机的 agent 调度器
   sidekick ack --permalink <链接>      桌面或 T3 的会话确认要回这条消息：daemon 以你的名义给它点表情（设置 → 回复方式 → 确认要回时点表情），让对方知道在处理了；不回的不点
   sidekick desk-guide [--triage]       Claude 桌面 app 的会话怎么用上面这几条命令（工作区的 skill slack-desk 让会话先跑它）；在 T3 Code 的会话里跑，打印 T3 的用法；--triage 打印 T3 分诊会话的用法
   sidekick route --conversation <key> (--to <会话 id> --reason <证据> | --new --reason <理由> | --skip --reason <理由>)   T3 的 Slack 分诊会话交结论：转给已有会话、新开会话，或不用回
+  sidekick feedback --permalink <链接> --note <哪里不对> [--expected <会话 id>|new|skip]   记下你对一个 Slack 对话去向的纠正（T3），用来调分诊；--expected 是开着的会话时，顺手把这个对话改交给它
   sidekick doctor                      体检：每一项不通过都给出修法（菜单栏面板 → 设置 → 诊断 是同一套）
   sidekick --version                   版本号
   全局：--profile <名字>`, `sidekick — a local agent dispatcher
@@ -99,6 +100,7 @@ const help = () => t(`sidekick — 本机的 agent 调度器
   sidekick ack --permalink <link>      A desktop or T3 session will answer this message: the daemon reacts to it as you (Settings → Replies → Reaction when it will answer), so the writer knows it is being handled; nothing is put on what goes unanswered
   sidekick desk-guide [--triage]       How a Claude desktop app session uses the commands above (the workspace's skill slack-desk has the session run it first); run in a T3 Code thread, the T3 how-to; --triage, the T3 triage thread's
   sidekick route --conversation <key> (--to <thread id> --reason <evidence> | --new --reason <why> | --skip --reason <why>)   The Slack triage thread in T3 decides: hand to an open thread, start a new one, or no answer needed
+  sidekick feedback --permalink <link> --note <what went wrong> [--expected <thread id>|new|skip]   Keep your correction of where a Slack conversation went (T3), for tuning triage; expecting an open thread also moves the conversation to it
   sidekick doctor                      Diagnostics: every failing check says how to fix it (same as menu bar panel → Settings → Diagnostics)
   sidekick --version                   Version
   Global: --profile <name>`);
@@ -329,6 +331,35 @@ async function main(): Promise<void> {
         console.error(said);
         process.exitCode = 1;
       }
+      return;
+    }
+
+    case "feedback": {
+      const link = parsePermalink(flag("permalink") ?? "");
+      const note = flag("note")?.trim();
+      const expected = flag("expected")?.trim() || null;
+      if (!link || !note || (expected !== null && expected !== "new" && expected !== "skip" && !/^\w[\w:.-]*$/.test(expected))) {
+        throw new Error(t(
+          "用法：sidekick feedback --permalink <Slack 消息链接> --note <哪里不对，一句话> [--expected <会话 id> | new | skip]",
+          "Usage: sidekick feedback --permalink <Slack message link> --note <what went wrong, one line> [--expected <thread id> | new | skip]",
+        ));
+      }
+      if (loadSettings().handler !== "t3") throw new Error(t("sidekick feedback 只在「谁来处理 Slack」选了 T3 Code 时用。", "sidekick feedback is for when T3 Code handles Slack."));
+      const { db } = ctx();
+      const r = await feedback(db, { link, note, expected, by: process.env.T3CODE_THREAD_ID || null, me: cachedMe(db) });
+      if ("down" in r) {
+        console.error(t("T3 Code 没在运行，没记也没改交：打开 T3 Code 后再跑一次。", "T3 Code is not running; nothing kept or moved. Run it again once T3 Code is open."));
+        process.exitCode = 1;
+        return;
+      }
+      const { row, move } = r;
+      console.log([
+        t(`已记下对 ${row.conversation} 的纠正（#${row.id}）${row.went_to ? `，它当时交给了 ${row.went_to}` : ""}。`, `Kept your correction of ${row.conversation} (#${row.id})${row.went_to ? `; it had gone to ${row.went_to}` : ""}.`),
+        move === "moved" ? t(`已把这个对话改交给 ${expected}，之后的新消息也发过去。`, `Moved the conversation to ${expected}; its new messages go there too.`)
+          : move === "already" ? t(`这个对话已经交给 ${expected}，没再改。`, `The conversation already goes to ${expected}; left as is.`)
+            : move === "closed" ? t(`会话 ${expected} 已归档或不存在，没改交。`, `Thread ${expected} is archived or gone; not moved.`)
+              : "",
+      ].filter(Boolean).join("\n"));
       return;
     }
 

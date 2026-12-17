@@ -29,16 +29,20 @@
 //   T3 not running          `t3` exits 1 saying no server runs: what was taken goes back undelivered and
 //                           is tried again next tick (the daemon tells me once it has waited a while).
 //
+//   records                 each event handed to a thread keeps that thread's id (events.t3_thread), so a
+//                           message's way can be traced after its conversation moved on; `sidekick
+//                           feedback` keeps where I say one should have gone (table feedback), and moves it.
+//
 // The thread's agent learns what to do from the workspace's skill slack-desk, which has it run
 // `sidekick desk-guide` first: in a T3 thread that prints templates/t3.md (desk.ts deskGuide).
 
 import type { Database } from "bun:sqlite";
 import { join } from "node:path";
-import { getMeta, setMeta, type EventRow, type T3ThreadRow, type T3TriageRow } from "./db.ts";
+import { getMeta, setMeta, type EventRow, type FeedbackRow, type T3ThreadRow, type T3TriageRow } from "./db.ts";
 import { claim, CLAIM_LOOKBACK_SEC, CLAIM_TTL_MS, eventLine, INBOX, INBOX_MAX_CONVERSATIONS, release, take, threadKey } from "./desk.ts";
 import { isClosing } from "./intake.ts";
 import { shellQuote } from "./runner.ts";
-import type { Me } from "./slack.ts";
+import type { Me, SlackLink } from "./slack.ts";
 import { clip, HOME, runProcess, SELF, VERSION } from "./util.ts";
 
 /** The `t3` the T3 Code desktop app installs for this user. */
@@ -126,6 +130,12 @@ export function claimForT3(db: Database, threads: Array<{ channel: string; root:
 const undeliver = (db: Database, events: EventRow[]) => {
   const back = db.prepare("UPDATE events SET delivered_at = NULL, delivered_to = NULL WHERE id = ?");
   for (const ev of events) back.run(ev.id);
+};
+
+/** These events went to this T3 thread. */
+const sentTo = (db: Database, events: EventRow[], threadId: string) => {
+  const mark = db.prepare("UPDATE events SET t3_thread = ? WHERE id = ?");
+  for (const ev of events) mark.run(threadId, ev.id);
 };
 
 /** The new thread's title, until its agent names it after what the conversation is about. */
@@ -358,6 +368,7 @@ export async function dispatchT3(db: Database, o: T3Options): Promise<T3Tick> {
     }
     if (target) {
       handedTo(db, d.conversation, target, now);
+      sentTo(db, events, target);
       tick.sent += 1;
     }
     done.run(now, d.id);
@@ -392,6 +403,7 @@ export async function dispatchT3(db: Database, o: T3Options): Promise<T3Tick> {
       if (typeof sent === "object") return fail(sent, batches.slice(i));
       if (sent) {
         handedTo(db, b.conversation, mapped.thread_id, now);
+        sentTo(db, b.events, mapped.thread_id);
         tick.sent += 1;
         continue;
       }
@@ -427,6 +439,58 @@ export async function dispatchT3(db: Database, o: T3Options): Promise<T3Tick> {
   })();
   tick.triaged = toTriage.length;
   return tick;
+}
+
+/** A conversation I moved to this thread (`sidekick feedback --expected <thread>`). */
+export function movedMessage(lines: string[], note: string): string {
+  return [
+    `Sidekick 按使用者的纠正，把一个 Slack 对话改交给本会话（${note}）。按 skill slack-desk 的 thread 会话处理；这个对话之后的新消息，Sidekick 会作为新的一轮发到本会话。`,
+    "",
+    ...lines,
+  ].join("\n");
+}
+
+/** What `sidekick feedback` did: the row it kept and whether the conversation moved; or nothing, T3 being closed. */
+export type FeedbackResult =
+  | { row: FeedbackRow; move: "moved" | "already" | "closed" | null }
+  | { down: T3Run };
+
+/**
+ * `sidekick feedback`: where a conversation should have gone (a T3 thread, "new", "skip") or what else
+ * went wrong, kept for tuning triage. Expecting a thread that is open moves the conversation there at
+ * once: that thread gets it, told why, and its new messages follow. With T3 closed nothing is kept.
+ */
+export async function feedback(
+  db: Database,
+  o: { link: SlackLink; note: string; expected: string | null; by: string | null; me: Me | null; exec?: T3Exec; now?: number },
+): Promise<FeedbackResult> {
+  const now = o.now ?? Date.now();
+  const { channel, ts, threadTs } = o.link;
+  const ev = db.prepare("SELECT * FROM events WHERE source = 'slack' AND channel = ? AND ts = ?").get(channel, ts) as EventRow | null;
+  const conversation = ev ? conversationKey(ev) : threadTs ? threadKey(channel, threadTs) : channel.startsWith("D") ? `dm:${channel}` : threadKey(channel, ts);
+  const current = threadRow(db, conversation)?.thread_id ?? null;
+  // Where it went: its own record, else (handed before events kept one) the conversation's thread, unless triage skipped it.
+  const triaged = ev?.delivered_to?.startsWith("triage:")
+    ? db.prepare("SELECT decision FROM t3_triage WHERE id = ?").get(Number(ev.delivered_to.slice("triage:".length))) as { decision: string | null } | null
+    : null;
+  const went = ev?.t3_thread ?? (triaged?.decision === "skip" ? null : current);
+  let move: "moved" | "already" | "closed" | null = null;
+  if (o.expected && o.expected !== "new" && o.expected !== "skip") {
+    if (o.expected === current) move = "already";
+    else {
+      const lines = ev ? [eventLine(o.me, ev)] : [JSON.stringify({ link: o.link.url })];
+      const sent = await sendTo(o.exec ?? t3Exec, o.expected, movedMessage(lines, o.note));
+      if (typeof sent === "object") return { down: sent };
+      move = sent ? "moved" : "closed";
+      if (sent) handedTo(db, conversation, o.expected, now);
+    }
+  }
+  const id = Number(db.prepare(`
+    INSERT INTO feedback (created_at, conversation, event_id, went_to, expected, note, moved_at, by_thread)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(now, conversation, ev?.id ?? null, went, o.expected, o.note, move === "moved" ? now : null, o.by)
+    .lastInsertRowid);
+  return { row: db.prepare("SELECT * FROM feedback WHERE id = ?").get(id) as FeedbackRow, move };
 }
 
 /** For the doctor (handler t3): `t3` is there, T3 Code runs, and the workspace is one of its projects. */
