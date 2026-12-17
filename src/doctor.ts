@@ -7,7 +7,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Profile } from "./config.ts";
 import { claimedThreads, inboxWaiting } from "./desk.ts";
-import { T3_CLI, t3Status } from "./t3.ts";
+import { T3_CLI, t3Status, TRIAGE_META } from "./t3.ts";
+import { getMeta } from "./db.ts";
 import { isUnwritten, readPersona } from "./persona.ts";
 import { t } from "./i18n.ts";
 import type { SlackStatus } from "./realtime.ts";
@@ -367,6 +368,31 @@ async function t3Check(profile: Profile): Promise<Body> {
   return { status: "fail", detail: t(`t3 出错：${r.error}`, `t3 failed: ${r.error}`) };
 }
 
+/** handler t3: today's triage thread, what it decided in the last day, and whether it kept anyone waiting (t3.ts). */
+function triageCheck(db: Database | null, now: number): Body {
+  if (!db) return { status: "ok", detail: t("账本打不开，看不了", "The ledger did not open") };
+  let id: string | null = null;
+  try {
+    id = (JSON.parse(getMeta(db, TRIAGE_META) ?? "null") as { id?: string } | null)?.id ?? null;
+  } catch { /* none yet */ }
+  if (!id) return { status: "ok", detail: t("还没开：第一个新对话来时自动开", "Not started yet: it starts with the first new conversation") };
+  const n = Object.fromEntries((db.prepare("SELECT COALESCE(decision, 'waiting') d, COUNT(*) n FROM t3_triage WHERE sent_at > ? GROUP BY 1").all(now - 24 * 3600_000) as Array<{ d: string; n: number }>).map((r) => [r.d, r.n]));
+  const c = (k: string) => n[k] ?? 0;
+  const detail = t(
+    `分诊会话 ${id}。24 小时内：转给已有会话 ${c("to")} 个，新开 ${c("new")} 个，不用回 ${c("skip")} 个，超时 ${c("timeout")} 个，在等结论 ${c("waiting")} 个`,
+    `Triage thread ${id}. Last 24 h: ${c("to")} to open threads, ${c("new")} new, ${c("skip")} no answer, ${c("timeout")} timed out, ${c("waiting")} waiting`,
+  );
+  if (!c("timeout")) return { status: "ok", detail };
+  return {
+    status: "warn",
+    detail,
+    fix: t(
+      "看分诊会话是不是停在等回答或者出错了。超时的对话已经照常新开了会话，没丢",
+      "See whether the triage thread is waiting for an answer or failed. Conversations that timed out got a thread of their own as before; nothing is lost",
+    ),
+  };
+}
+
 interface DaemonApi { ok: boolean; error?: string; slack?: SlackStatus; version?: string }
 
 /** From the CLI: ask the running daemon for its live state (and whether it answers at all). */
@@ -409,7 +435,12 @@ export async function runDoctor(input: DoctorInput): Promise<DoctorReport> {
       ? [check("reaction", t("确认要回时点的表情", "Reaction when answering"), () => reactionCheck(input.db, pickupEmoji(settings, input.profile!.slack.pickupReaction)!))]
       : []),
     ...(input.profile && settings.handler === "desktop" ? [check("desk", t("Claude 桌面 app 接 Slack", "Slack in the Claude desktop app"), () => deskCheck(input.db, now))] : []),
-    ...(input.profile && settings.handler === "t3" ? [check("t3", t("T3 Code 接 Slack", "Slack in T3 Code"), () => t3Check(input.profile!))] : []),
+    ...(input.profile && settings.handler === "t3"
+      ? [
+          check("t3", t("T3 Code 接 Slack", "Slack in T3 Code"), () => t3Check(input.profile!)),
+          check("triage", t("T3 的 Slack 分诊", "Slack triage in T3"), () => triageCheck(input.db, now)),
+        ]
+      : []),
   ]);
   return { at: Date.now(), checks };
 }

@@ -41,6 +41,7 @@ import { shellQuote } from "./runner.ts";
 import { clip, hash, newId, SELF, SLACKCLI } from "./util.ts";
 import guide from "../templates/desk.md" with { type: "text" };
 import t3Guide from "../templates/t3.md" with { type: "text" };
+import triageGuide from "../templates/t3-triage.md" with { type: "text" };
 
 export const INBOX = "inbox";
 /** A thread stays its session's this long after the last heartbeat. */
@@ -176,6 +177,8 @@ export interface TakeOptions {
   maxConversations?: number;
   /** A rule leaves this message out: it is marked "skipped" and wakes nobody. */
   skip?: (ev: EventRow) => boolean;
+  /** Not now: left pending for a later take (its conversation waits for the T3 triage thread, t3.ts). */
+  hold?: (ev: EventRow) => boolean;
 }
 
 /**
@@ -192,6 +195,7 @@ export function take(db: Database, key: string, o: TakeOptions = {}): EventRow[]
     const everyReply = key !== INBOX && Boolean((db.prepare("SELECT all_replies FROM waiters WHERE key = ?").get(key) as { all_replies: number } | null)?.all_replies);
     const byConversation = new Map<string, EventRow[]>();
     for (const ev of pending(db, key, now)) {
+      if (o.hold?.(ev)) continue;
       // In a claimed thread, someone else's reply wakes the session only when it answers me (or --all-replies).
       const notToMe = ev.kind === "reply" && !everyReply && !isReplyToMe(db, ev);
       if (notToMe || o.skip?.(ev)) {
@@ -305,10 +309,11 @@ export function eventLine(me: Me | null, ev: EventRow): string {
 /**
  * `sidekick desk-guide`: the sessions' how-to, with the commands as this machine runs them. A thread in
  * T3 Code (T3 puts T3CODE_THREAD_ID in its agents' environment) gets the T3 one (templates/t3.md); a
- * session in the Claude desktop app, the desktop one (templates/desk.md).
+ * session in the Claude desktop app, the desktop one (templates/desk.md). `--triage`: the T3 triage
+ * thread's (templates/t3-triage.md), which the daemon's first message to it names.
  */
-export function deskGuide(env: Record<string, string | undefined> = process.env): string {
-  return (env.T3CODE_THREAD_ID ? t3Guide : guide)
+export function deskGuide(env: Record<string, string | undefined> = process.env, o: { triage?: boolean } = {}): string {
+  return (o.triage ? triageGuide : env.T3CODE_THREAD_ID ? t3Guide : guide)
     .replaceAll("{{sidekick}}", SELF.map(shellQuote).join(" "))
     .replaceAll("{{slackcli}}", shellQuote(SLACKCLI));
 }

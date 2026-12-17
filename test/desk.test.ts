@@ -493,4 +493,14 @@ describe("desk-guide", () => {
     expect(g).not.toContain("wait --inbox");
     expect(g).not.toContain("wrap_up");
   });
+
+  test("--triage: the T3 triage thread's how-to, which decides with route and answers nobody", () => {
+    const g = deskGuide({ T3CODE_THREAD_ID: "thread-1" }, { triage: true });
+    expect(g).not.toContain("{{");
+    expect(g).toContain("Slack 分诊会话");
+    expect(g).toContain(`${SELF.join(" ")} route --conversation <key> --to`);
+    expect(g).toContain(`${SELF.join(" ")} route --conversation <key> --new`);
+    expect(g).toContain(`${SELF.join(" ")} route --conversation <key> --skip`);
+    expect(g).not.toContain("reply --permalink");
+  });
 });

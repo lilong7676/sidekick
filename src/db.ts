@@ -28,8 +28,9 @@ export interface EventRow {
   /** When a Claude desktop session took it through `sidekick wait` (desk.ts), instead of a task. */
   delivered_at: number | null;
   /**
-   * The waiter that took it ("inbox", "thread:<channel>:<ts>"); "skipped" when a rule left it out;
-   * "before-claim" for a reply older than its thread's claim; "mine" for my own message (kind "mine").
+   * The waiter that took it ("inbox", "thread:<channel>:<ts>"); "triage:<id>" when it went to the T3
+   * triage thread (t3_triage row id, t3.ts); "skipped" when a rule left it out; "before-claim" for a reply
+   * older than its thread's claim; "mine" for my own message (kind "mine").
    */
   delivered_to: string | null;
   /**
@@ -73,6 +74,26 @@ export interface T3ThreadRow {
   created_at: number;
   /** The last time a message of the conversation went to the thread. */
   sent_at: number;
+}
+
+/** A new Slack conversation handed to the T3 triage thread, and what became of it (handler t3, t3.ts). */
+export interface T3TriageRow {
+  id: number;
+  /** As in t3_threads. Its messages are the events delivered to "triage:<id>". */
+  conversation: string;
+  /** The triage thread it went to: only that thread decides it (`sidekick route`). */
+  triage_thread: string;
+  /** The archived T3 thread that had the conversation before, if any: a new thread is told of it. */
+  previous: string | null;
+  sent_at: number;
+  /** "to" (target, an open thread), "new", "skip", or "timeout" (no decision in time: a new thread). Null until then. */
+  decision: string | null;
+  target: string | null;
+  /** The triage thread's evidence for "to", or why "skip" needs no answer. */
+  reason: string | null;
+  decided_at: number | null;
+  /** When the daemon carried the decision out. */
+  done_at: number | null;
 }
 
 export interface TaskRow {
@@ -236,6 +257,20 @@ export function openDb(stateDir: string): Database {
       created_at   INTEGER NOT NULL,
       sent_at      INTEGER NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS t3_triage (
+      id            INTEGER PRIMARY KEY AUTOINCREMENT,
+      conversation  TEXT NOT NULL,
+      triage_thread TEXT NOT NULL,
+      previous      TEXT,
+      sent_at       INTEGER NOT NULL,
+      decision      TEXT,
+      target        TEXT,
+      reason        TEXT,
+      decided_at    INTEGER,
+      done_at       INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_t3_triage_open ON t3_triage(done_at, conversation);
   `);
   const eventColumns = (db.prepare("PRAGMA table_info(events)").all() as Array<{ name: string }>).map((c) => c.name);
   if (!eventColumns.includes("delivered_at")) db.exec("ALTER TABLE events ADD COLUMN delivered_at INTEGER");

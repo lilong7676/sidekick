@@ -15,7 +15,7 @@ import { shellQuote } from "./runner.ts";
 import { cachedMe, collectSlack, draftById, parsePermalink } from "./slack.ts";
 import { inboxSkip, intakeSlack, isClosing } from "./intake.ts";
 import { claim, CLAIM_LOOKBACK_SEC, deskGuide, deskReply, type DeskTarget, dmTarget, eventLine, INBOX, INBOX_MAX_CONVERSATIONS, poll, type Poll, release, REPLY_WAIT_MS, threadKey, threadTarget, WAIT_POLL_MS } from "./desk.ts";
-import { claimForT3 } from "./t3.ts";
+import { claimForT3, route, TRIAGE_TIMEOUT_MS } from "./t3.ts";
 import { acknowledge } from "./pickup.ts";
 import { startTaskRun } from "./handle.ts";
 import { clip, log, setLogDir, VERSION } from "./util.ts";
@@ -71,7 +71,8 @@ const help = () => t(`sidekick — 本机的 agent 调度器
   sidekick reply --permalink <链接> --text-file <文件> [--commits <替你承诺了什么>] [--todo <要你本人做的事>] [--alt-file <没发的候选> …]   桌面会话交回复，回到那条消息的 thread（私信主界面用 --recipient-id <私信 id>）：全托管时由 daemon 发出（带署名，私信你一份，附上承诺、待办和没发的候选），退出 0；半托管不发，退出 2，照常起草等你确认
   sidekick reply --approved --draft-id <草稿 id>   你在桌面会话里批准了草稿：由 daemon 发出，带「approved by me」署名（关了署名就原样发草稿），不看托管模式
   sidekick ack --permalink <链接>      桌面或 T3 的会话确认要回这条消息：daemon 以你的名义给它点表情（设置 → 回复方式 → 确认要回时点表情），让对方知道在处理了；不回的不点
-  sidekick desk-guide                  Claude 桌面 app 的会话怎么用上面这几条命令（工作区的 skill slack-desk 让会话先跑它）；在 T3 Code 的会话里跑，打印 T3 的用法
+  sidekick desk-guide [--triage]       Claude 桌面 app 的会话怎么用上面这几条命令（工作区的 skill slack-desk 让会话先跑它）；在 T3 Code 的会话里跑，打印 T3 的用法；--triage 打印 T3 分诊会话的用法
+  sidekick route --conversation <key> (--to <会话 id> --reason <证据> | --new | --skip --reason <理由>)   T3 的 Slack 分诊会话交结论：转给已有会话、新开会话，或不用回
   sidekick doctor                      体检：每一项不通过都给出修法（菜单栏面板 → 设置 → 诊断 是同一套）
   sidekick --version                   版本号
   全局：--profile <名字>`, `sidekick — a local agent dispatcher
@@ -96,7 +97,8 @@ const help = () => t(`sidekick — 本机的 agent 调度器
   sidekick reply --permalink <link> --text-file <file> [--commits <what it promises for you>] [--todo <what is on you>] [--alt-file <a candidate not sent> …]   A desktop session hands over a reply, in that message's thread (a DM's main view: --recipient-id <DM id>): in Full auto the daemon sends it (signed, with a copy DMed to you that names the promise, your to-do and the candidates not sent), exit 0; in Approve first nothing is sent, exit 2, and the session drafts it for you as before
   sidekick reply --approved --draft-id <draft id>   You approved the draft in the desktop session: the daemon sends it, signed "approved by me" (the draft as is when signing is off), whatever the mode
   sidekick ack --permalink <link>      A desktop or T3 session will answer this message: the daemon reacts to it as you (Settings → Replies → Reaction when it will answer), so the writer knows it is being handled; nothing is put on what goes unanswered
-  sidekick desk-guide                  How a Claude desktop app session uses the commands above (the workspace's skill slack-desk has the session run it first); run in a T3 Code thread, the T3 how-to
+  sidekick desk-guide [--triage]       How a Claude desktop app session uses the commands above (the workspace's skill slack-desk has the session run it first); run in a T3 Code thread, the T3 how-to; --triage, the T3 triage thread's
+  sidekick route --conversation <key> (--to <thread id> --reason <evidence> | --new | --skip --reason <why>)   The Slack triage thread in T3 decides: hand to an open thread, start a new one, or no answer needed
   sidekick doctor                      Diagnostics: every failing check says how to fix it (same as menu bar panel → Settings → Diagnostics)
   sidekick --version                   Version
   Global: --profile <name>`);
@@ -293,6 +295,43 @@ async function main(): Promise<void> {
     case "reply":
       return replyFromDesk();
 
+    case "route": {
+      const conversation = flag("conversation");
+      const to = flag("to");
+      const reason = flag("reason")?.trim() || undefined;
+      const picked = [to !== undefined, has("new"), has("skip")].filter(Boolean).length;
+      const decision = to !== undefined ? "to" : has("new") ? "new" : "skip";
+      if (!conversation || picked !== 1 || (decision !== "new" && !reason) || (to !== undefined && !/^\w[\w:.-]*$/.test(to))) {
+        throw new Error(t(
+          "用法：sidekick route --conversation <key> (--to <会话 id> --reason <证据> | --new | --skip --reason <为什么不用回>)",
+          "Usage: sidekick route --conversation <key> (--to <thread id> --reason <evidence> | --new | --skip --reason <why no answer>)",
+        ));
+      }
+      const caller = process.env.T3CODE_THREAD_ID;
+      if (loadSettings().handler !== "t3" || !caller) {
+        throw new Error(t("sidekick route 只给 T3 Code 里的 Slack 分诊会话用。", "sidekick route is for the Slack triage thread in T3 Code."));
+      }
+      if (to === caller) throw new Error(t("不能转给分诊会话自己：要处理就 --new。", "Not to the triage thread itself: use --new for a thread that handles it."));
+      const r = route(ctx().db, conversation, caller, { decision, target: to, reason });
+      const said = {
+        noted: decision === "to"
+          ? t(`已记下：Sidekick 15 秒内把这个对话转给 ${to}，之后的新消息也发过去。`, `Noted: within 15 s sidekick hands this conversation to ${to}, and its new messages after it.`)
+          : decision === "new"
+            ? t("已记下：Sidekick 15 秒内给这个对话开一个新会话。", "Noted: within 15 s sidekick starts a new thread for this conversation.")
+            : t("已记下：这个对话不用回，不开会话。它再来新消息，还会交给分诊。", "Noted: no answer needed, no thread. A new message in it comes back to triage."),
+        decided: t("这个对话已经有结论了，不用再跑。", "This conversation is already decided; no need to run it again."),
+        timeout: t(`这个对话等分诊超过 ${TRIAGE_TIMEOUT_MS / 60_000} 分钟，Sidekick 已经给它开了新会话，不用再跑。`, `This conversation waited for triage over ${TRIAGE_TIMEOUT_MS / 60_000} minutes, so sidekick already started a thread for it; no need to run it again.`),
+        "not-yours": t("这个对话不是交给本会话分诊的（可能交给了更新的分诊会话），没记。", "This conversation was not handed to this thread for triage (maybe to a newer one); nothing noted."),
+        unknown: t("Sidekick 没把这个对话交给分诊过：看看 key 是不是抄错了（照消息里「## 对话」后面的原样写）。", "sidekick never handed this conversation to triage: check the key (copy it as it follows \"## 对话\" in the message)."),
+      }[r];
+      if (r === "noted" || r === "decided" || r === "timeout") console.log(said);
+      else {
+        console.error(said);
+        process.exitCode = 1;
+      }
+      return;
+    }
+
     case "ack": {
       const link = parsePermalink(flag("permalink") ?? "");
       if (!link) throw new Error(t("用法：sidekick ack --permalink <要回的那条消息的链接>", "Usage: sidekick ack --permalink <link to the message you will answer>"));
@@ -312,7 +351,7 @@ async function main(): Promise<void> {
     }
 
     case "desk-guide":
-      return void process.stdout.write(deskGuide());
+      return void process.stdout.write(deskGuide(process.env, { triage: has("triage") }));
 
     case "doctor": {
       let profile: Profile | null = null;

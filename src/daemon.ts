@@ -358,7 +358,9 @@ export async function runDaemon(profiles: Profile[], opts: DaemonOptions = {}): 
         else if (settings.handler === "t3") {
           if (s === first && slackOn(profile)) {
             const r = await dispatchT3(db, { root: profile.root, me: cachedMe(db), dmMergeHours: settings.dmMergeHours, skip: inboxSkip() });
+            for (const d of r.routed) log(`t3: triage ${d.decision} ${d.conversation}${d.target ? ` → ${d.target}` : ""}${d.reason ? ` (${d.reason})` : ""}`);
             if (r.sent) log(`t3: handed ${r.sent} conversation(s) to T3 Code, ${r.started} in new thread(s)`);
+            if (r.triaged) log(`t3: ${r.triaged} new conversation(s) to the triage thread`);
             const failure = r.failed ? (r.failed.down ? "T3 Code is not running" : r.failed.error) : null;
             if (failure !== t3Failure) log(failure ? `t3: handing over stopped: ${failure}` : "t3: handing over works again");
             t3Failure = failure;
