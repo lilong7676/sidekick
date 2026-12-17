@@ -307,6 +307,26 @@ export function openDb(stateDir: string): Database {
       moved_at     INTEGER,
       by_thread    TEXT
     );
+
+    CREATE TABLE IF NOT EXISTS proposals (
+      id           INTEGER PRIMARY KEY AUTOINCREMENT,
+      created_at   INTEGER NOT NULL,
+      channel      TEXT NOT NULL,
+      thread_ts    TEXT,
+      about        TEXT,
+      kind         TEXT,
+      text         TEXT NOT NULL,
+      alternatives TEXT,
+      commits      TEXT,
+      mode         TEXT NOT NULL,
+      outcome      TEXT,
+      similarity   REAL,
+      base         INTEGER,
+      final_text   TEXT,
+      tried_at     INTEGER,
+      settled_at   INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_proposals_open ON proposals(settled_at, created_at);
   `);
   const eventColumns = (db.prepare("PRAGMA table_info(events)").all() as Array<{ name: string }>).map((c) => c.name);
   if (!eventColumns.includes("delivered_at")) db.exec("ALTER TABLE events ADD COLUMN delivered_at INTEGER");

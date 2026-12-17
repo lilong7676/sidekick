@@ -17,7 +17,8 @@ import { checkForUpdate, type UpdateInfo } from "./update.ts";
 import type { RunHandle } from "./runner.ts";
 import { setLang, t } from "./i18n.ts";
 import { effectiveMode, loadSettings, pickupEmoji, timetableSwitch, uiLang } from "./settings.ts";
-import { cachedMe, collectSlack, collectWatched, dmSelf, keepSocketMessage } from "./slack.ts";
+import { cachedMe, collectSlack, collectWatched, dmSelf, keepSocketMessage, myFirstMessageSince } from "./slack.ts";
+import { settleProposals } from "./proposals.ts";
 import { claimOf, type DeskStatus, INBOX_STALE_MS, inboxBacklog, inboxHeld, strandedInbox, WATCH_POLL_MS, WATCH_SAFETY_MS, watchedThreads } from "./desk.ts";
 import { dispatchT3, releaseT3Claims } from "./t3.ts";
 import { inboxSkip, intakeSlack } from "./intake.ts";
@@ -395,6 +396,12 @@ export async function runDaemon(profiles: Profile[], opts: DaemonOptions = {}): 
         };
         // Whoever is waiting sees their message will be answered (pickup.ts); it never holds up the rest.
         if (slackOn(profile)) await reactPickedUp(db, pickupEmoji(settings, profile.slack.pickupReaction)).catch((e) => log(`pickup: ${String(e).slice(0, 200)}`));
+        // What became of the drafts sessions handed over a day ago (proposals.ts).
+        if (slackOn(profile)) {
+          await settleProposals(db, (channel, threadTs, sinceSec) => myFirstMessageSince(db, channel, threadTs, sinceSec))
+            .then((n) => n && log(`slack: ${n} reply draft(s) got their outcome`))
+            .catch((e) => log(`proposals: ${String(e).slice(0, 200)}`));
+        }
         await processDecisions(db, (id) => running.has(id), undefined, async (a, text) => {
           // Full mode said something on my behalf: always tell me what, so I can follow up.
           if (a.decision_note === AUTO_NOTE) await notifyAutoSent(db, a, text, { macos: settings.notifyMacos ?? profile.notify.macos, slack: !opts.noSlack });

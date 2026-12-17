@@ -40,6 +40,7 @@ src/
   intake.ts         Slack 消息 → 任务（同一对话合并）；跳过规则、收尾话、下班时间只收不处理
   desk.ts           交给 Claude 桌面 app：sidekick wait 的认领、心跳、交付（handler: desktop 时的 inbox，以及会话认领的 thread）
   t3.ts             交给 T3 Code：每轮用 t3 thread start / send 把对话派给 T3 的会话（handler: t3），记下对话去了哪个会话
+  proposals.ts      会话经 sidekick reply 交的回复：记下草稿和类型，一天后和我实际发的那条比对出结局，供按类型放权
   handle.ts         处理一个任务：prompt、启动参数、跑完后的状态
   facts.ts          运行前查好、写进 prompt 的事实：发信人在哪些用户组、消息里 PR 的状态
   runner.ts         spawn claude -p（接口按 ACP 形状）

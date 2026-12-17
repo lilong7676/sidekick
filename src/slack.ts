@@ -474,6 +474,11 @@ export async function draftById(id: string): Promise<{ channel: string; threadTs
 
 /** The first message I posted in this conversation (or thread) after `sinceSec`, or null if none. */
 export async function myMessageSince(db: Database, channel: string, threadTs: string | null, sinceSec: number): Promise<string | null> {
+  return (await myFirstMessageSince(db, channel, threadTs, sinceSec))?.text ?? null;
+}
+
+/** Like myMessageSince, with the message's ts. */
+export async function myFirstMessageSince(db: Database, channel: string, threadTs: string | null, sinceSec: number): Promise<{ ts: string; text: string } | null> {
   const me = await whoami(db);
   const args = ["conversations", "read", channel, "--oldest", String(sinceSec), "--limit", "100"];
   if (threadTs) args.push("--thread-ts", threadTs);
@@ -481,7 +486,7 @@ export async function myMessageSince(db: Database, channel: string, threadTs: st
   const mine = (data.messages ?? [])
     .filter((m) => m.user === me.userId && Number(m.ts) > sinceSec) // a thread read always includes its parent
     .sort((a, b) => Number(a.ts) - Number(b.ts));
-  return mine.length ? mine[0].text ?? "" : null;
+  return mine.length ? { ts: String(mine[0].ts), text: mine[0].text ?? "" } : null;
 }
 
 // ---- daemon-only writes ----------------------------------------------------------------------------

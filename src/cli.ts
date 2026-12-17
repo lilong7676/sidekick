@@ -17,6 +17,7 @@ import { inboxSkip, intakeSlack, isClosing } from "./intake.ts";
 import { claim, CLAIM_LOOKBACK_SEC, deskGuide, deskReply, type DeskTarget, dmTarget, eventLine, INBOX, INBOX_MAX_CONVERSATIONS, poll, type Poll, release, REPLY_WAIT_MS, threadKey, threadTarget, WAIT_POLL_MS } from "./desk.ts";
 import { claimForT3, feedback, route, TRIAGE_TIMEOUT_MS } from "./t3.ts";
 import { acknowledge } from "./pickup.ts";
+import { recordProposal, REPLY_KINDS, replyKind } from "./proposals.ts";
 import { startTaskRun } from "./handle.ts";
 import { clip, log, setLogDir, VERSION } from "./util.ts";
 import { setLang, t } from "./i18n.ts";
@@ -525,7 +526,8 @@ main().catch((e) => {
  * aimed like its draft: `--permalink` in that message's thread, `--recipient-id` in a DM's main view.
  * Full mode: the daemon sends it on its next pass and this waits to say how it went (exit 0 sent, 1 not);
  * `--commits`, `--todo` and `--alt-file` (the candidates it was picked over) go in the copy to me.
- * Approve first: nothing is sent or recorded (exit 2); the session drafts the reply and waits for me.
+ * Approve first: nothing is sent (exit 2); the session drafts the reply and waits for me.
+ * Both modes record what was handed over, with `--kind`, so its outcome can be told later (proposals.ts).
  * `--approved --draft-id`: I approved that draft in the session; it goes as Slack holds it now, in any mode.
  */
 async function replyFromDesk(): Promise<void> {
@@ -562,13 +564,28 @@ async function replyFromDesk(): Promise<void> {
     text = readFileSync(file, "utf8").trim();
   }
   if (!text) throw new Error(t("回复是空的", "The reply is empty"));
+  const notes = approved ? {} : replyNotes({ commits: flag("commits"), todo: flag("todo"), alternatives: flags("alt-file").map((f) => readFileSync(f, "utf8")) });
+  const { kind, unknown } = replyKind(flag("kind"), notes.commits);
+  if (unknown) console.error(t(`不认识 --kind ${unknown}，记成未分类。可选：${REPLY_KINDS.join(" / ")}`, `Unknown --kind ${unknown}, recorded without a kind. One of: ${REPLY_KINDS.join(" / ")}`));
+  /** What the session handed over, for its outcome (proposals.ts). Never in the way of the reply itself. */
+  const record = (db: ReturnType<typeof openDb>, mode: "semi" | "full") => {
+    try {
+      recordProposal(db, { channel: target.channel, threadTs: target.threadTs, about: target.about, kind, text, alternatives: notes.alternatives ?? [], commits: notes.commits ?? null, mode });
+    } catch (e) {
+      log(`reply: recording the draft failed: ${String((e as Error).message ?? e).slice(0, 200)}`);
+    }
+  };
   if (!approved && effectiveMode(loadSettings()).mode !== "full") {
+    try {
+      record(ctx().db, "semi");
+    } catch (e) {
+      log(`reply: recording the draft failed: ${String((e as Error).message ?? e).slice(0, 200)}`);
+    }
     console.log(t("半托管：没有发。照常起草，等使用者确认后再发。", "Approve first: not sent. Draft the reply and send it once the user agrees."));
     process.exitCode = 2;
     return;
   }
   const { db } = ctx();
-  const notes = replyNotes({ commits: flag("commits"), todo: flag("todo"), alternatives: flags("alt-file").map((f) => readFileSync(f, "utf8")) });
   const id = deskReply(db, target, text, Date.now(), approved ? { approved, draftId, blocks } : { notes });
   const state = () => db.prepare("SELECT status, result FROM approvals WHERE id = ?").get(id) as Pick<ApprovalRow, "status" | "result">;
   /** Wait up to `ms` for the daemon to send or fail; true once it did and this has said so. */
@@ -576,6 +593,7 @@ async function replyFromDesk(): Promise<void> {
     for (const until = Date.now() + ms; Date.now() < until; await Bun.sleep(1_000)) {
       const a = state();
       if (a.status === "executed") {
+        if (!approved) record(db, "full");
         console.log(approved ? t("已发出。", "Sent.") : t("全托管：已发出。", "Full auto: sent."));
         return true;
       }
