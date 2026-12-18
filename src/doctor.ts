@@ -8,7 +8,7 @@ import { join } from "node:path";
 import type { Profile } from "./config.ts";
 import { claimedThreads, inboxWaiting } from "./desk.ts";
 import { T3_CLI, t3Status, TRIAGE_META } from "./t3.ts";
-import { LINEAR_FILE, linearApi, type LinearApi, type LinearStatus, loadLinearStore, RENEW_MS } from "./linear.ts";
+import { LINEAR_FILE, linearAccess, linearApi, type LinearApi, linearOn, type LinearStatus, loadLinearStore, RENEW_MS } from "./linear.ts";
 import { getMeta } from "./db.ts";
 import { isUnwritten, readPersona } from "./persona.ts";
 import { t } from "./i18n.ts";
@@ -401,7 +401,7 @@ function triageCheck(db: Database | null, now: number): Body {
 }
 
 /** Linear on: the app's credentials and token, that the app is in the workspace, and who may hand work over (linear.ts). */
-async function linearAppCheck(profile: Profile, api: LinearApi, now: number): Promise<Body> {
+async function linearAppCheck(api: LinearApi, now: number): Promise<Body> {
   const store = loadLinearStore();
   const set = (key: string) => `${selfCmd()} linear set ${key} < <${t("存着值的文件", "file holding the value")}>`;
   if (!store.clientId || !store.clientSecret) {
@@ -419,11 +419,12 @@ async function linearAppCheck(profile: Profile, api: LinearApi, now: number): Pr
     `App "${me.name}" in workspace ${me.organization.name}; token good for ${Math.max(0, Math.floor(days))} more days (renewed with ${RENEW_MS / 86_400_000} left)`,
   );
   if (!me.app) return { status: "fail", detail: t(`${tilde(LINEAR_FILE)} 里的 token 不是 app 的（${me.name}）`, `The token in ${tilde(LINEAR_FILE)} is not the app's (${me.name})`), fix: t("重新存 client id 和 secret", "Save the client id and secret again"), command: set("clientId") };
-  if (!profile.linear!.allow.length) {
+  if (!linearAccess(loadLinearStore()).allow.length) {
     return {
       status: "warn",
       detail: `${detail}${t("；允许名单是空的：谁派的活都会被婉拒", "; the allow list is empty: everyone's work is turned down")}`,
-      fix: t("在 profile.yaml 的 linear.allow 写上你自己的 Linear 邮箱或用户 id", "Put your own Linear email or user id under linear.allow in profile.yaml"),
+      fix: t("在面板的 连接 → Linear 里加上你自己的 Linear 邮箱", "Add your own Linear email in the panel under Connections → Linear"),
+      command: `${selfCmd()} linear allow <${t("你的 Linear 邮箱", "your Linear email")}>`,
     };
   }
   return { status: "ok", detail };
@@ -457,19 +458,19 @@ function relayCheck(status: LinearStatus | null | undefined, daemonUp: boolean, 
   };
 }
 
-/** Linear on: the projects linear.teams names are T3 Code projects. */
-async function linearProjectsCheck(profile: Profile): Promise<Body> {
+/** Linear on: the teams' projects are T3 Code projects. */
+async function linearProjectsCheck(teams: Record<string, string>): Promise<Body> {
   const bad: string[] = [];
-  for (const [team, dir] of Object.entries(profile.linear!.teams)) {
+  for (const [team, dir] of Object.entries(teams)) {
     const r = await t3Status(dir);
     if (r === "down") return { status: "warn", detail: t("T3 Code 没在运行，看不了", "T3 Code is not running, so it cannot be seen") };
     if (r !== "ok") bad.push(`${team} → ${tilde(dir)}`);
   }
-  if (!bad.length) return { status: "ok", detail: t(`${Object.keys(profile.linear!.teams).length} 个 team 各有 T3 项目`, `${Object.keys(profile.linear!.teams).length} team(s) each have a T3 project`) };
+  if (!bad.length) return { status: "ok", detail: t(`${Object.keys(teams).length} 个 team 各有 T3 项目`, `${Object.keys(teams).length} team(s) each have a T3 project`) };
   return {
     status: "fail",
     detail: t(`这些不是 T3 Code 的项目，开不了会话：${bad.join("、")}`, `Not T3 Code projects, so no thread can start there: ${bad.join(", ")}`),
-    fix: t("在 T3 Code 里把这些目录加成项目，或者改 profile.yaml 的 linear.teams", "Add these directories as projects in T3 Code, or change linear.teams in profile.yaml"),
+    fix: t("在 T3 Code 里把这些目录加成项目，或者在面板的 连接 → Linear 里改团队目录", "Add these directories as projects in T3 Code, or change the team folders in the panel under Connections → Linear"),
   };
 }
 
@@ -497,6 +498,9 @@ export async function runDoctor(input: DoctorInput): Promise<DoctorReport> {
   const settings = loadSettings();
   const slackOn = input.profile?.slack.enabled ?? false;
   const now = Date.now();
+  const linear = loadLinearStore();
+  const linearIsOn = linearOn(linear);
+  const teams = linearAccess(linear).teams;
   const checks = await Promise.all([
     check("profile", t("工作区配置", "Workspace config"), () => profileCheck(input)),
     check("daemon", t("常驻服务", "Background service"), () => daemonCheck(inDaemon, api)),
@@ -515,15 +519,15 @@ export async function runDoctor(input: DoctorInput): Promise<DoctorReport> {
       ? [check("reaction", t("确认要回时点的表情", "Reaction when answering"), () => reactionCheck(input.db, pickupEmoji(settings, input.profile!.slack.pickupReaction)!))]
       : []),
     ...(input.profile && settings.handler === "desktop" ? [check("desk", t("Claude 桌面 app 接 Slack", "Slack in the Claude desktop app"), () => deskCheck(input.db, now))] : []),
-    ...(input.profile && (settings.handler === "t3" || input.profile.linear)
+    ...(input.profile && (settings.handler === "t3" || linearIsOn)
       ? [check("t3", settings.handler === "t3" ? t("T3 Code 接 Slack", "Slack in T3 Code") : t("T3 Code 接 Linear", "Linear in T3 Code"), () => t3Check(input.profile!))]
       : []),
     ...(input.profile && settings.handler === "t3" ? [check("triage", t("T3 的 Slack 分诊", "Slack triage in T3"), () => triageCheck(input.db, now))] : []),
-    ...(input.profile?.linear
+    ...(input.profile && linearIsOn
       ? [
-          check("linear-app", t("Linear app", "Linear app"), () => linearAppCheck(input.profile!, input.linearApi ?? linearApi(), now)),
+          check("linear-app", t("Linear app", "Linear app"), () => linearAppCheck(input.linearApi ?? linearApi(), now)),
           check("relay", t("Linear 信箱（relay）", "Linear mailbox (relay)"), () => relayCheck(api.linear, api.ok, now)),
-          ...(Object.keys(input.profile.linear.teams).length ? [check("linear-projects", t("Linear team 的 T3 项目", "T3 projects for Linear teams"), () => linearProjectsCheck(input.profile!))] : []),
+          ...(Object.keys(teams).length ? [check("linear-projects", t("Linear team 的 T3 项目", "T3 projects for Linear teams"), () => linearProjectsCheck(teams))] : []),
         ]
       : []),
   ]);

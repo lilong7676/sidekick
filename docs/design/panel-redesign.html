@@ -1,0 +1,720 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>sidekick 面板改版稿</title>
+<style>
+:root {
+  --accent: #6c5ce7; --accent2: #a78bfa;
+  --bg: #f5f6fb; --card: #ffffff; --text: #1f2233; --muted: #7a7f95; --faint: #a9adbf; --line: #eceef5;
+  --green: #12b886; --amber: #f08c00; --coral: #fa5252; --blue: #3b82f6; --violet: #7c5cff;
+  --slack: #4a154b; --linear: #5e6ad2;
+  --soft: color-mix(in srgb, var(--accent) 11%, var(--card));
+  --shadow: 0 1px 2px rgba(31, 34, 51, .05), 0 4px 14px rgba(31, 34, 51, .06);
+  --page: #e9ebf3;
+}
+[data-theme="mint"] { --accent: #0fb5a0; --accent2: #5eead4; }
+[data-theme="orange"] { --accent: #ff7a45; --accent2: #ffc078; }
+.dark {
+  --bg: #15161c; --card: #20212a; --text: #ecedf3; --muted: #9093a6; --faint: #5f6275; --line: #2d2f3b;
+  --shadow: 0 1px 2px rgba(0,0,0,.3), 0 4px 14px rgba(0,0,0,.25); --page: #0e0f13;
+  --slack: #e0b3e3; --linear: #a5adf5;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body { color: var(--text); font: 13px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif; }
+button { font: inherit; color: inherit; cursor: pointer; }
+
+/* ---------- page chrome (not part of the panel) ---------- */
+.page-head { display: flex; align-items: center; gap: 16px; padding: 14px 28px 0; }
+.page-head h1 { font-size: 16px; margin: 0; }
+.page-head .sub { color: var(--muted-foreground, #7a7f95); }
+.picker { display: flex; gap: 6px; align-items: center; margin-left: auto; }
+.picker span { color: var(--muted-foreground, #7a7f95); margin-right: 2px; }
+.picker button { color: var(--text); border: 1px solid var(--line); background: var(--card); border-radius: 999px; padding: 4px 12px; display: flex; align-items: center; gap: 6px; }
+.picker button.on { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.picker i { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+.notes { margin: 20px 28px 4px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; max-width: 1820px; }
+.note { background: var(--card); border-radius: 12px; padding: 12px 14px; box-shadow: var(--shadow); }
+.note b { display: block; margin-bottom: 2px; }
+.note p { margin: 0; color: var(--muted); }
+.gallery { display: flex; flex-wrap: wrap; gap: 28px 24px; padding: 24px 28px 60px; }
+.shot { display: flex; flex-direction: column; gap: 8px; }
+.cap { display: flex; align-items: baseline; gap: 8px; }
+.cap .n { width: 20px; height: 20px; border-radius: 50%; background: var(--accent); color: #fff; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; flex: none; transform: translateY(3px); }
+.cap b { font-size: 14px; color: var(--foreground, #1f2233); }
+.page-head h1 { color: var(--foreground, #1f2233); }
+.note b { color: var(--text); }
+.cap span { color: var(--muted-foreground, #7a7f95); }
+/* narrow page (e.g. shown inline in a chat): caption beside each panel */
+@media (max-width: 1000px) {
+  .page-head { padding: 0 0 4px; flex-wrap: wrap; gap: 8px 16px; }
+  .picker { margin-left: 0; }
+  .notes { margin: 8px 0 0; grid-template-columns: 1fr 1fr; }
+  .gallery { padding: 24px 0 8px; gap: 28px; }
+  .shot { flex-direction: row; align-items: flex-start; gap: 16px; }
+  .cap { flex-direction: column; align-items: flex-start; gap: 4px; width: 200px; flex: none; padding-top: 6px; }
+  .cap .n { transform: none; }
+}
+
+/* ---------- the panel ---------- */
+.pop { width: 440px; height: 680px; display: flex; flex-direction: column; background: var(--bg); border-radius: 14px; overflow: hidden; box-shadow: 0 10px 40px rgba(31, 34, 51, .16), 0 0 0 1px rgba(31, 34, 51, .06); position: relative; }
+.ic { width: 16px; height: 16px; flex: none; }
+.ic.s { width: 14px; height: 14px; }
+.ic.l { width: 20px; height: 20px; }
+
+.hd { display: flex; align-items: center; gap: 8px; padding: 12px 14px 10px; }
+.brand { display: flex; align-items: center; gap: 7px; font-size: 15px; }
+.brand b { letter-spacing: -.2px; }
+.logo { width: 24px; height: 24px; display: inline-flex; }
+.prof { font-size: 11px; color: var(--muted); background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 0 6px; }
+.hd-r { margin-left: auto; display: flex; align-items: center; gap: 6px; }
+.health { display: flex; align-items: center; gap: 4px; border: none; background: var(--card); border-radius: 999px; padding: 3px 9px; font-size: 11.5px; color: var(--muted); box-shadow: var(--shadow); }
+.health i { width: 7px; height: 7px; border-radius: 50%; display: inline-block; margin-left: 3px; }
+.d-ok { background: var(--green); box-shadow: 0 0 0 3px color-mix(in srgb, var(--green) 20%, transparent); }
+.d-warn { background: var(--amber); box-shadow: 0 0 0 3px color-mix(in srgb, var(--amber) 22%, transparent); }
+.d-off { background: var(--faint); }
+.mode { display: flex; align-items: center; gap: 4px; border: none; border-radius: 999px; padding: 3px 10px; font-size: 11.5px; font-weight: 600; background: var(--soft); color: var(--accent); }
+.ibtn { border: none; background: transparent; color: var(--muted); padding: 4px; border-radius: 8px; display: inline-flex; }
+.ibtn:hover { background: var(--card); color: var(--text); }
+.is-full .hd { background: linear-gradient(120deg, #ff8a5c, #ff5f7e); color: #fff; }
+.is-full .hd .prof { background: rgba(255,255,255,.2); border-color: transparent; color: #fff; }
+.is-full .hd .health { background: rgba(255,255,255,.2); color: #fff; box-shadow: none; }
+.is-full .hd .mode { background: #fff; color: #ff5f7e; }
+.is-full .hd .ibtn { color: #fff; }
+.fullbar { display: flex; align-items: center; gap: 8px; padding: 0 14px 10px; background: linear-gradient(120deg, #ff8a5c, #ff5f7e); color: #fff; font-size: 12px; }
+.fullbar button { margin-left: auto; border: none; background: rgba(255,255,255,.22); color: #fff; border-radius: 999px; padding: 2px 10px; font-size: 11.5px; }
+
+.body { flex: 1; overflow-y: auto; padding: 2px 14px 16px; scrollbar-width: thin; }
+.tabbar { display: grid; grid-template-columns: repeat(4, 1fr); border-top: 1px solid var(--line); background: var(--card); padding: 6px 6px 8px; }
+.tabbar button { border: none; background: none; display: flex; flex-direction: column; align-items: center; gap: 2px; color: var(--faint); font-size: 11px; position: relative; padding: 3px 0; border-radius: 10px; }
+.tabbar button.on { color: var(--accent); font-weight: 600; }
+.tabbar button.on .ic { stroke-width: 2.3; }
+.tabbar .bdg { position: absolute; top: 0; left: calc(50% + 6px); min-width: 16px; height: 16px; border-radius: 8px; background: var(--coral); color: #fff; font-size: 10px; font-weight: 700; display: flex; align-items: center; justify-content: center; padding: 0 4px; border: 2px solid var(--card); }
+.tabbar .bdg.dot { min-width: 10px; width: 10px; height: 10px; padding: 0; left: calc(50% + 7px); top: 2px; }
+
+/* common bits */
+.card { background: var(--card); border-radius: 14px; box-shadow: var(--shadow); padding: 12px; margin-top: 10px; }
+.muted { color: var(--muted); }
+.small { font-size: 12px; }
+.row-flex { display: flex; align-items: center; gap: 8px; }
+.right { margin-left: auto; }
+.btn { border: 1px solid var(--line); background: var(--card); border-radius: 9px; padding: 5px 11px; display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; white-space: nowrap; }
+.btn:hover { border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); }
+.btn.pri { background: linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 70%, var(--accent2))); border-color: transparent; color: #fff; font-weight: 600; box-shadow: 0 2px 8px color-mix(in srgb, var(--accent) 35%, transparent); }
+.btn.ghost { border-color: transparent; background: transparent; color: var(--muted); }
+.btn.danger { color: var(--coral); }
+.btn.sm { padding: 3px 9px; font-size: 12px; border-radius: 8px; }
+.acts { display: flex; gap: 6px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
+.pill { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 600; border-radius: 999px; padding: 1px 8px; white-space: nowrap; }
+.p-amber { color: var(--amber); background: color-mix(in srgb, var(--amber) 13%, var(--card)); }
+.p-coral { color: var(--coral); background: color-mix(in srgb, var(--coral) 12%, var(--card)); }
+.p-blue { color: var(--blue); background: color-mix(in srgb, var(--blue) 12%, var(--card)); }
+.p-green { color: var(--green); background: color-mix(in srgb, var(--green) 13%, var(--card)); }
+.p-gray { color: var(--muted); background: color-mix(in srgb, var(--muted) 12%, var(--card)); }
+.p-violet { color: var(--violet); background: color-mix(in srgb, var(--violet) 12%, var(--card)); }
+.pulse { width: 6px; height: 6px; border-radius: 50%; background: currentColor; animation: pulse 1.2s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: .25; } }
+.sec { display: flex; align-items: center; gap: 6px; margin: 16px 2px 0; font-size: 12px; font-weight: 600; color: var(--muted); }
+h2.title { font-size: 18px; margin: 6px 2px 2px; letter-spacing: -.3px; }
+.lead { color: var(--muted); margin: 0 2px; font-size: 12.5px; }
+.back { border: none; background: none; color: var(--muted); display: inline-flex; align-items: center; gap: 2px; padding: 4px 0; font-size: 12.5px; }
+.back:hover { color: var(--accent); }
+
+/* composer + segmented */
+.composer { display: flex; align-items: center; gap: 6px; background: var(--card); border-radius: 14px; box-shadow: var(--shadow); padding: 5px 5px 5px 12px; margin-top: 4px; border: 1.5px solid transparent; }
+.composer:focus-within { border-color: color-mix(in srgb, var(--accent) 50%, transparent); }
+.composer input { flex: 1; border: none; outline: none; background: none; font: inherit; color: var(--text); }
+.composer input::placeholder { color: var(--faint); }
+.send { width: 30px; height: 30px; border-radius: 10px; border: none; background: var(--soft); color: var(--accent); display: inline-flex; align-items: center; justify-content: center; }
+.segs { display: flex; gap: 6px; margin-top: 12px; }
+.segs button { border: none; background: transparent; border-radius: 999px; padding: 4px 11px; color: var(--muted); display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; }
+.segs button.on { background: var(--card); color: var(--text); font-weight: 600; box-shadow: var(--shadow); }
+.segs .cnt { font-size: 11px; font-weight: 700; color: #fff; background: var(--coral); border-radius: 8px; padding: 0 5px; min-width: 16px; text-align: center; }
+.segs button:not(.on) .cnt.soft { background: color-mix(in srgb, var(--muted) 18%, transparent); color: var(--muted); }
+.segs .cnt.soft { background: color-mix(in srgb, var(--blue) 15%, transparent); color: var(--blue); }
+
+/* task cards */
+.task { cursor: pointer; transition: transform .12s; }
+.task:hover { transform: translateY(-1px); }
+.t-top { display: flex; align-items: center; gap: 8px; }
+.ava { width: 28px; height: 28px; border-radius: 50%; color: #fff; font-weight: 700; font-size: 12px; display: inline-flex; align-items: center; justify-content: center; flex: none; }
+.ava.lin { background: var(--card); border: 1px solid var(--line); }
+.who { display: flex; flex-direction: column; min-width: 0; line-height: 1.3; }
+.who b { font-size: 13px; }
+.who .meta { font-size: 11.5px; color: var(--muted); display: flex; align-items: center; gap: 4px; }
+.src { display: inline-flex; align-items: center; gap: 3px; }
+.src .lg { width: 11px; height: 11px; }
+.t-msg { margin: 8px 0 0; font-size: 13px; }
+.judge { display: flex; gap: 6px; margin-top: 8px; font-size: 12px; color: var(--muted); }
+.judge .ic { color: var(--accent); margin-top: 2px; }
+.draft { margin-top: 8px; background: var(--soft); border-radius: 10px; padding: 8px 10px; font-size: 12.5px; position: relative; }
+.draft .lbl { font-size: 11px; font-weight: 600; color: var(--accent); display: block; margin-bottom: 2px; }
+.draft textarea { width: 100%; border: none; background: transparent; font: inherit; color: var(--text); resize: none; outline: none; padding: 0; }
+.deny-row { display: flex; gap: 6px; margin-top: 10px; }
+.deny-row input { flex: 1; border: 1px solid var(--line); background: var(--bg); border-radius: 9px; padding: 5px 9px; font: inherit; color: var(--text); outline: none; }
+.cost { font-size: 11.5px; color: var(--faint); }
+.prog { height: 4px; border-radius: 2px; background: color-mix(in srgb, var(--blue) 15%, transparent); margin-top: 10px; overflow: hidden; }
+.prog i { display: block; height: 100%; width: 40%; border-radius: 2px; background: linear-gradient(90deg, var(--blue), var(--accent2)); animation: slide 1.6s ease-in-out infinite; }
+@keyframes slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(260%); } }
+.done-line { display: flex; align-items: center; gap: 8px; color: var(--green); font-weight: 600; }
+.mini { display: flex; align-items: center; gap: 10px; padding: 9px 2px; border-bottom: 1px solid var(--line); cursor: pointer; }
+.mini:last-child { border-bottom: none; }
+.mini .ttl { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.list-card { padding: 4px 12px; }
+
+/* banners */
+.banner { display: flex; align-items: center; gap: 10px; border-radius: 12px; padding: 9px 12px; margin-top: 8px; font-size: 12.5px; }
+.banner.up { background: linear-gradient(120deg, color-mix(in srgb, var(--green) 14%, var(--card)), color-mix(in srgb, var(--accent) 10%, var(--card))); }
+.banner.warn { background: color-mix(in srgb, var(--amber) 13%, var(--card)); }
+.banner .btn { margin-left: auto; }
+
+/* detail */
+.chips { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 2px 0; }
+.chip { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--muted); background: var(--card); border-radius: 999px; padding: 2px 9px; box-shadow: var(--shadow); border: none; }
+a.chip, button.chip { color: var(--accent); cursor: pointer; text-decoration: none; }
+.verdict { background: linear-gradient(135deg, var(--soft), var(--card)); }
+.verdict .lbl { display: flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 600; color: var(--accent); margin-bottom: 3px; }
+.appr { border: 1.5px solid color-mix(in srgb, var(--amber) 45%, transparent); }
+.appr .hd2 { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.ta { width: 100%; min-height: 74px; border: 1px solid var(--line); background: var(--bg); border-radius: 10px; padding: 8px 10px; font: inherit; color: var(--text); resize: vertical; outline: none; }
+.ta:focus { border-color: var(--accent); }
+.tip { font-size: 11.5px; color: var(--muted); margin-top: 6px; display: flex; gap: 5px; }
+.menu-wrap { position: relative; }
+.menu { position: absolute; right: 0; top: 34px; z-index: 5; background: var(--card); border-radius: 12px; box-shadow: 0 8px 30px rgba(31,34,51,.18); padding: 5px; width: 190px; }
+.menu button { display: flex; width: 100%; border: none; background: none; text-align: left; padding: 7px 10px; border-radius: 8px; gap: 8px; align-items: center; }
+.menu button:hover { background: var(--bg); }
+.menu .sep { height: 1px; background: var(--line); margin: 4px 6px; }
+.tl { position: relative; margin: 8px 0 0 6px; padding-left: 18px; }
+.tl::before { content: ""; position: absolute; left: 5px; top: 6px; bottom: 6px; width: 2px; background: var(--line); border-radius: 1px; }
+.tl-i { position: relative; padding: 4px 0 10px; }
+.tl-i::before { content: ""; position: absolute; left: -17px; top: 9px; width: 10px; height: 10px; border-radius: 50%; background: var(--card); border: 2px solid var(--faint); }
+.tl-i.ac::before { border-color: var(--accent); background: var(--accent); }
+.tl-i .t { font-size: 11.5px; color: var(--muted); }
+.quote { background: var(--card); border-radius: 10px; padding: 7px 10px; margin-top: 4px; box-shadow: var(--shadow); }
+.logbtn { border: none; background: none; color: var(--accent); font-size: 12px; padding: 0; display: inline-flex; align-items: center; gap: 2px; }
+
+/* settings list */
+.glist { background: var(--card); border-radius: 14px; box-shadow: var(--shadow); margin-top: 10px; overflow: hidden; }
+.gi { display: flex; align-items: center; gap: 11px; padding: 10px 12px; cursor: pointer; border: none; background: none; width: 100%; text-align: left; }
+.gi + .gi { border-top: 1px solid var(--line); }
+.gi:hover { background: color-mix(in srgb, var(--bg) 60%, transparent); }
+.sq { width: 28px; height: 28px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; color: #fff; flex: none; }
+.gi .lab { flex: 1; min-width: 0; }
+.gi .lab b { font-weight: 500; display: block; }
+.gi .lab span { font-size: 11.5px; color: var(--muted); }
+.gi .val { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.gi .chev { color: var(--faint); }
+.new { color: #fff !important; font-size: 10px !important; display: inline !important; font-weight: 700; color: #fff; background: var(--green); border-radius: 6px; padding: 0 5px; margin-left: 6px; }
+
+/* setting rows */
+.srow { display: flex; align-items: center; gap: 10px; padding: 10px 12px; }
+.srow + .srow { border-top: 1px solid var(--line); }
+.srow .txt { flex: 1; min-width: 0; }
+.srow .txt b { font-weight: 500; display: flex; align-items: center; gap: 5px; }
+.srow .txt span { display: block; font-size: 11.5px; color: var(--muted); }
+.info { color: var(--faint); display: inline-flex; cursor: help; }
+.sw { width: 36px; height: 21px; border-radius: 11px; background: color-mix(in srgb, var(--muted) 30%, transparent); position: relative; border: none; flex: none; transition: background .15s; padding: 0; }
+.sw::after { content: ""; position: absolute; top: 2px; left: 2px; width: 17px; height: 17px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.25); transition: transform .15s; }
+.sw.on { background: var(--accent); }
+.sw.on::after { transform: translateX(15px); }
+.segc { display: inline-flex; background: var(--bg); border-radius: 10px; padding: 3px; gap: 2px; }
+.segc button { border: none; background: none; border-radius: 8px; padding: 4px 10px; font-size: 12px; color: var(--muted); white-space: nowrap; }
+.segc button.on { background: var(--card); color: var(--text); font-weight: 600; box-shadow: var(--shadow); }
+.seg-hint { font-size: 11.5px; color: var(--muted); padding: 0 12px 10px; margin-top: -4px; }
+.sel { border: 1px solid var(--line); background: var(--bg); border-radius: 9px; padding: 4px 26px 4px 10px; font-size: 12.5px; color: var(--text); position: relative; white-space: nowrap; }
+.sel::after { content: "⌄"; position: absolute; right: 9px; top: 1px; color: var(--muted); }
+.optcards { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 12px; }
+.opt { border: 1.5px solid var(--line); background: var(--card); border-radius: 12px; padding: 10px; text-align: left; display: flex; flex-direction: column; gap: 3px; }
+.opt b { display: flex; align-items: center; gap: 6px; }
+.opt span { font-size: 11.5px; color: var(--muted); }
+.opt.on { border-color: var(--accent); background: var(--soft); }
+.opt.on.hot { border-color: #ff6b6b; background: color-mix(in srgb, #ff6b6b 9%, var(--card)); }
+.tchips { display: flex; gap: 6px; flex-wrap: wrap; padding: 0 12px 12px; }
+.tchip { display: inline-flex; align-items: center; gap: 5px; border-radius: 999px; padding: 3px 6px 3px 10px; background: var(--soft); color: var(--accent); font-size: 12px; font-weight: 600; }
+.tchip .x { width: 16px; height: 16px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; background: color-mix(in srgb, var(--accent) 15%, transparent); }
+.tchip.add { background: none; border: 1.5px dashed var(--line); color: var(--muted); padding: 2px 10px; font-weight: 500; }
+.slackmsg { margin: 0 12px 12px; border-radius: 10px; background: var(--bg); padding: 8px 10px; font-size: 12px; }
+.slackmsg .sig { color: var(--faint); font-size: 11px; }
+
+/* connections */
+.conn-hd { display: flex; align-items: center; gap: 10px; padding: 12px 12px 10px; }
+.brandsq { width: 32px; height: 32px; border-radius: 9px; display: inline-flex; align-items: center; justify-content: center; flex: none; }
+.conn-hd .nm { flex: 1; }
+.conn-hd .nm b { display: block; font-size: 14px; }
+.conn-hd .nm span { font-size: 11.5px; color: var(--muted); }
+.kv { display: grid; grid-template-columns: 70px 1fr; gap: 4px 10px; padding: 0 12px 12px; font-size: 12px; }
+.kv dt { color: var(--muted); }
+.kv dd { margin: 0; }
+.ok { color: var(--green); }
+.warnc { color: var(--amber); }
+.statgrid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 10px; }
+.stat { background: var(--card); border-radius: 12px; box-shadow: var(--shadow); padding: 9px 10px; }
+.stat .k { font-size: 11px; color: var(--muted); display: flex; align-items: center; gap: 5px; }
+.stat .v { font-size: 13.5px; font-weight: 600; margin-top: 2px; }
+.stat .s { font-size: 11px; color: var(--muted); }
+.teamrow { display: flex; align-items: center; gap: 8px; padding: 8px 12px; font-size: 12.5px; }
+.teamrow + .teamrow { border-top: 1px solid var(--line); }
+.tkey { font-weight: 700; font-size: 11.5px; background: color-mix(in srgb, var(--linear) 14%, var(--card)); color: var(--linear); border-radius: 6px; padding: 1px 7px; }
+code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; }
+.cred { display: flex; align-items: center; gap: 8px; padding: 8px 12px; font-size: 12.5px; }
+.cred + .cred { border-top: 1px solid var(--line); }
+.cred .k { width: 92px; color: var(--muted); }
+.cred .v { flex: 1; }
+.steps { padding: 4px 12px 12px; }
+.step { display: flex; gap: 10px; padding: 8px 0; }
+.step + .step { border-top: 1px dashed var(--line); }
+.stepn { width: 22px; height: 22px; border-radius: 50%; background: var(--soft); color: var(--accent); font-weight: 700; font-size: 11.5px; display: inline-flex; align-items: center; justify-content: center; flex: none; }
+.stepn.done { background: var(--green); color: #fff; }
+.step .txt { flex: 1; }
+.step .txt span { display: block; font-size: 11.5px; color: var(--muted); }
+.agentbox { background: linear-gradient(135deg, var(--soft), color-mix(in srgb, var(--accent2) 12%, var(--card))); }
+
+/* persona */
+.ftabs { display: flex; gap: 6px; margin-top: 12px; }
+.ftabs button { border: none; border-radius: 8px; padding: 3px 10px; background: transparent; color: var(--muted); font-size: 12px; }
+.ftabs button.on { background: var(--card); color: var(--text); font-weight: 600; box-shadow: var(--shadow); }
+.editor { width: 100%; height: 170px; margin-top: 8px; border: none; border-radius: 12px; box-shadow: var(--shadow); background: var(--card); padding: 10px 12px; font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text); resize: vertical; outline: none; }
+.trial-res { margin-top: 10px; border-radius: 10px; background: var(--bg); padding: 8px 10px; font-size: 12px; }
+
+/* onboarding */
+.gs { background: linear-gradient(140deg, color-mix(in srgb, var(--accent) 16%, var(--card)), var(--card) 70%); }
+.gs h3 { margin: 0; font-size: 15px; }
+.bar { height: 6px; border-radius: 3px; background: color-mix(in srgb, var(--accent) 14%, transparent); margin: 8px 0 4px; overflow: hidden; }
+.bar i { display: block; height: 100%; border-radius: 3px; background: linear-gradient(90deg, var(--accent), var(--accent2)); }
+.empty { text-align: center; padding: 26px 20px 10px; color: var(--muted); }
+.empty svg { width: 120px; height: 90px; }
+.empty b { display: block; color: var(--text); font-size: 14px; margin-top: 4px; }
+
+/* checks */
+.chk { display: flex; gap: 10px; padding: 9px 12px; }
+.chk + .chk { border-top: 1px solid var(--line); }
+.chk .ico { width: 20px; height: 20px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; flex: none; color: #fff; font-size: 11px; font-weight: 800; }
+.chk .txt { flex: 1; min-width: 0; }
+.chk .txt span { display: block; font-size: 11.5px; color: var(--muted); }
+.fix { margin-top: 6px; background: var(--bg); border-radius: 8px; padding: 6px 8px; display: flex; align-items: center; gap: 8px; }
+.fix code { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.toast { position: absolute; left: 50%; bottom: 72px; transform: translateX(-50%); background: var(--text); color: var(--bg); border-radius: 999px; padding: 6px 14px; font-size: 12px; white-space: nowrap; animation: fade 2.2s forwards; z-index: 9; }
+@keyframes fade { 0%, 80% { opacity: 1; } 100% { opacity: 0; } }
+</style>
+</head>
+<body data-theme="violet">
+<svg width="0" height="0" style="position:absolute">
+  <defs>
+    <linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" style="stop-color:var(--accent)" /><stop offset="1" style="stop-color:var(--accent2)" /></linearGradient>
+  </defs>
+</svg>
+
+<div class="page-head">
+  <h1>sidekick 面板改版稿</h1>
+  <span class="sub">菜单栏弹窗 440×680 · 每个框都能点</span>
+  <div class="picker" id="themes">
+    <span>主色</span>
+    <button data-theme="violet" class="on"><i style="background:#6c5ce7"></i>靛紫</button>
+    <button data-theme="mint"><i style="background:#0fb5a0"></i>薄荷</button>
+    <button data-theme="orange"><i style="background:#ff7a45"></i>橘子</button>
+    <span style="margin-left:10px">外观</span>
+    <button id="darkbtn">深色</button>
+  </div>
+</div>
+
+<div class="notes">
+  <div class="note"><b>① 导航换成底部四个标签</b><p>收件箱 · 连接 · 分身 · 设置。顶部只留连接灯、托管模式和独立窗口按钮。</p></div>
+  <div class="note"><b>② 收件箱里直接批</b><p>要你批的回复在列表里就能批、改、拒；Linear 派的活也进列表，标明交给了 T3 Code。</p></div>
+  <div class="note"><b>③ 新增「连接」页</b><p>Slack、Linear、T3 Code 各一张卡，状态、登录、谁来处理都在这里。Linear 有单独一页：中转、token、允许名单、团队目录、凭证。</p></div>
+  <div class="note"><b>④ 设置拆成目录加子页</b><p>原来一长页 12 组，改成三组目录，每行右边显示当前值；长说明收进 ⓘ，行内只留一句。</p></div>
+  <div class="note"><b>⑤ 状态更好认</b><p>全托管时头部整条变成珊瑚色；诊断异常和新版本用横幅提示，不再挤在一排小标签里。</p></div>
+  <div class="note"><b>⑥ 配色</b><p>浅灰蓝底、白色圆角卡片、一种主色，状态用薄荷绿 / 琥珀 / 珊瑚 / 天蓝。右上角可以切三套主色和深色。</p></div>
+</div>
+
+<div class="gallery" id="gallery"></div>
+
+<script>
+const I = {
+  inbox: '<polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>',
+  link: '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
+  user: '<path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>',
+  sliders: '<line x1="4" x2="4" y1="21" y2="14"/><line x1="4" x2="4" y1="10" y2="3"/><line x1="12" x2="12" y1="21" y2="12"/><line x1="12" x2="12" y1="8" y2="3"/><line x1="20" x2="20" y1="21" y2="16"/><line x1="20" x2="20" y1="12" y2="3"/><line x1="2" x2="6" y1="14" y2="14"/><line x1="10" x2="14" y1="8" y2="8"/><line x1="18" x2="22" y1="16" y2="16"/>',
+  send: '<path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/>',
+  right: '<path d="m9 18 6-6-6-6"/>',
+  left: '<path d="m15 18-6-6 6-6"/>',
+  check: '<path d="M20 6 9 17l-5-5"/>',
+  x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+  more: '<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>',
+  window: '<rect width="18" height="14" x="3" y="5" rx="2"/><path d="M3 9h18"/>',
+  out: '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
+  bell: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
+  msg: '<path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/>',
+  filter: '<path d="M22 3H2l8 9.46V19l4 2v-8.54L22 3z"/>',
+  cpu: '<rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2"/>',
+  pulse: '<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>',
+  info: '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>',
+  globe: '<circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>',
+  folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
+  clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+  spark: '<path d="M9.94 15.5A2 2 0 0 0 8.5 14.06l-6.14-1.58a.5.5 0 0 1 0-.96L8.5 9.94A2 2 0 0 0 9.94 8.5l1.58-6.14a.5.5 0 0 1 .96 0L14.06 8.5a2 2 0 0 0 1.44 1.44l6.14 1.58a.5.5 0 0 1 0 .96L15.5 14.06a2 2 0 0 0-1.44 1.44l-1.58 6.14a.5.5 0 0 1-.96 0z"/>',
+  zap: '<path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/>',
+  shield: '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/>',
+  refresh: '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
+  copy: '<rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+  plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
+  pen: '<path d="M21.17 6.81a1 1 0 0 0-3.99-3.99L3.84 16.17a2 2 0 0 0-.5.83l-1.32 4.35a.5.5 0 0 0 .62.62l4.35-1.32a2 2 0 0 0 .83-.5z"/>',
+  play: '<polygon points="6 3 20 12 6 21 6 3"/>',
+  key: '<path d="m15.5 7.5 2.3 2.3a1 1 0 0 0 1.4 0l2.1-2.1a1 1 0 0 0 0-1.4L19 4"/><path d="m21 2-9.6 9.6"/><circle cx="7.5" cy="15.5" r="5.5"/>',
+  cloud: '<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>',
+  terminal: '<polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/>',
+  book: '<path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20"/>',
+  hand: '<path d="M18 11V6a2 2 0 0 0-4 0v5"/><path d="M14 10V4a2 2 0 0 0-4 0v2"/><path d="M10 10.5V6a2 2 0 0 0-4 0v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/>',
+};
+const ic = (n, c = '') => `<svg class="ic ${c}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${I[n]}</svg>`;
+const LOGO = '<svg class="logo" viewBox="0 0 24 24"><rect width="24" height="24" rx="7.5" fill="url(#lg)"/><circle cx="8.8" cy="10.6" r="1.6" fill="#fff"/><circle cx="15.2" cy="10.6" r="1.6" fill="#fff"/><path d="M8.3 14.6c2 1.8 5.4 1.8 7.4 0" stroke="#fff" stroke-width="1.8" fill="none" stroke-linecap="round"/></svg>';
+const SLACK = (s = 11) => `<svg class="lg" width="${s}" height="${s}" viewBox="0 0 24 24"><rect x="9.5" y="2" width="5" height="11" rx="2.5" fill="#36c5f0"/><rect x="11" y="9.5" width="11" height="5" rx="2.5" fill="#2eb67d"/><rect x="9.5" y="11" width="5" height="11" rx="2.5" fill="#ecb22e"/><rect x="2" y="9.5" width="11" height="5" rx="2.5" fill="#e01e5a"/></svg>`;
+const LINEAR = (s = 11) => `<svg class="lg" width="${s}" height="${s}" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="var(--linear)"/><path d="M5.5 13.5l5 5M4.6 10.4l9 9M6 7l11 11M8.6 4.8l10.6 10.6" stroke="#fff" stroke-width="1.6" stroke-linecap="round" opacity=".9"/></svg>`;
+const T3 = (s = 11) => `<svg class="lg" width="${s}" height="${s}" viewBox="0 0 24 24"><rect width="24" height="24" rx="6" fill="#111"/><text x="12" y="16.5" text-anchor="middle" font-size="11" font-weight="800" fill="#fff" font-family="-apple-system,sans-serif">T3</text></svg>`;
+const COLORS = { Ann: '#ff8a65', Dana: '#26a69a', Ben: '#7986cb', Eve: '#f06292', Chen: '#66bb6a', Mia: '#9575cd', Bot: '#90a4ae' };
+const ava = (n) => `<span class="ava" style="background:${COLORS[n]}">${n[0]}</span>`;
+
+/* ---------- inbox ---------- */
+function apprCard(st, id, name, role, src, ago, msg, judge, draft, cost) {
+  if (st.approved.has(id)) return `<div class="card"><div class="done-line">${ic('check')}已批准，正在发给 ${name}<span class="right cost">${cost}</span></div></div>`;
+  const editing = st.editing === id, denying = st.denying === id;
+  return `<div class="card">
+    <div class="t-top task" data-go="detail">${ava(name)}<div class="who"><b>${name}（${role}）</b><span class="meta"><span class="src">${SLACK()} ${src}</span>· ${ago}</span></div><span class="pill p-amber right">待你批</span></div>
+    <p class="t-msg">${msg}</p>
+    <div class="judge">${ic('spark', 's')}<span>${judge}</span></div>
+    <div class="draft"><span class="lbl">回复草稿</span>${editing ? `<textarea rows="3">${draft}</textarea>` : draft}</div>
+    ${denying
+      ? `<div class="deny-row"><input placeholder="意见（可选，填了会按意见重做）"/><button class="btn sm danger" data-deny-ok="${id}">拒绝</button><button class="btn sm ghost" data-cancel>算了</button></div>`
+      : `<div class="acts"><button class="btn pri sm" data-approve="${id}">${ic('send', 's')}${editing ? '改后发送' : '批准发送'}</button>${editing ? `<button class="btn sm ghost" data-cancel>取消</button>` : `<button class="btn sm" data-edit="${id}">${ic('pen', 's')}改一改</button><button class="btn sm ghost" data-deny="${id}">拒绝</button>`}<span class="right cost">${cost}</span></div>`}
+  </div>`;
+}
+const cards = {
+  ann: (st) => apprCard(st, 'ann', 'Ann', '设计', '私信', '3 分钟前', '新版设置页的截图方便发我一下吗？想放到周会的分享里', '她要现成的截图，PR #128 的描述里就有，直接给链接。', '可以，截图在 PR #128 的描述里：github.com/acme/web/pull/128 浅色和深色都有，窄屏的在最下面。', '$0.51'),
+  dana: (st) => apprCard(st, 'dana', 'Dana', '后端', '@我', '8 分钟前', '@你 结账接口的超时现在是多少？网关那边想对齐一下', '代码里是 8 秒、重试 2 次，回复里附了出处。', '现在是 8 秒，失败重试 2 次，配置在 checkout/config.ts 第 42 行。', '$0.38'),
+  ben: () => `<div class="card task" data-go="detail">
+    <div class="t-top">${ava('Ben')}<div class="who"><b>Ben（产品）</b><span class="meta"><span class="src">${SLACK()} @我</span>· 24 分钟前</span></div><span class="pill p-coral right">要你定</span></div>
+    <p class="t-msg">@你 这个下周能上线吗？</p>
+    <div class="judge">${ic('hand', 's')}<span>要你定上线时间。分身里写了不替你承诺排期，所以没起草。</span></div>
+    <div class="acts"><button class="btn sm">${SLACK(12)} 去 Slack 回</button><button class="btn sm">${ic('terminal', 's')}在 Claude 里继续</button><span class="right cost">$0.47</span></div>
+  </div>`,
+  eve: () => `<div class="card task" data-go="detail">
+    <div class="t-top">${ava('Eve')}<div class="who"><b>Eve（运营）</b><span class="meta"><span class="src">${SLACK()} 私信</span>· 刚刚</span></div><span class="pill p-blue right"><i class="pulse"></i>处理中</span></div>
+    <p class="t-msg">活动页的埋点名单能再发我一份吗</p>
+    <div class="prog"><i></i></div>
+    <div class="row-flex small muted" style="margin-top:6px">正在查埋点文档 · 第 3 轮<span class="right cost">$0.12</span></div>
+  </div>`,
+  lin: () => `<div class="card">
+    <div class="t-top"><span class="ava lin">${LINEAR(18)}</span><div class="who"><b>APP-42 设置页首屏要 3 秒</b><span class="meta"><span class="src">${LINEAR()} Mia 派给你</span>· 5 分钟前</span></div><span class="pill p-violet right"><i class="pulse"></i>T3 处理中</span></div>
+    <div class="judge">${T3(14)}<span>T3 Code 新开了会话在查，进度会写回 Linear。</span></div>
+    <div class="acts"><button class="btn sm">${T3(12)} 在 T3 Code 打开</button><button class="btn sm">${LINEAR(12)} 在 Linear 打开</button></div>
+  </div>`,
+  done: () => `<div class="card list-card">
+    <div class="mini" data-go="detail">${ava('Chen')}<span class="ttl"><b>Chen</b> <span class="muted">问题都改完了不</span></span><span class="pill p-green">已回复</span><span class="cost">1 小时前</span></div>
+    <div class="mini" data-go="detail">${ava('Mia')}<span class="ttl"><b>Mia</b> <span class="muted">周五的分享你来讲吗</span></span><span class="pill p-gray">不用回</span><span class="cost">2 小时前</span></div>
+    <div class="mini" data-go="detail">${ava('Bot')}<span class="ttl"><b>Deploy Bot</b> <span class="muted">#releases 的 @channel</span></span><span class="pill p-gray">按规则跳过</span><span class="cost">3 小时前</span></div>
+  </div>`,
+};
+function inbox(st) {
+  const seg = st.seg;
+  const s = (id, label, cnt, soft) => `<button class="${seg === id ? 'on' : ''}" data-seg="${id}">${label}${cnt ? `<span class="cnt ${soft ? 'soft' : ''}">${cnt}</span>` : ''}</button>`;
+  let list = '';
+  if (seg === 'todo') list = cards.ann(st) + cards.dana(st) + cards.ben();
+  if (seg === 'run') list = cards.eve() + cards.lin();
+  if (seg === 'done') list = cards.done() + `<div class="row-flex small muted" style="margin:10px 4px 0">今天结束 9 个 · 花费 $2.37<button class="btn sm ghost right">清空已结束</button></div>`;
+  if (seg === 'all') list = cards.ann(st) + cards.dana(st) + cards.ben() + cards.eve() + cards.lin() + cards.done();
+  return `
+    <div class="banner up">${ic('zap', 's')}<span><b>新版本 beta.26</b> <span class="muted">· 修了 2 个问题</span></span><button class="btn pri sm">升级</button></div>
+    <div class="composer" style="margin-top:10px">${ic('spark', 's')}<input placeholder="派活：一句话或一个链接，⌘↩ 发送"/><button class="send">${ic('send', 's')}</button></div>
+    <div class="segs">${s('todo', '要你处理', 3)}${s('run', '进行中', 2, true)}${s('done', '已结束')}${s('all', '全部')}</div>
+    ${list}`;
+}
+
+/* ---------- detail ---------- */
+function detail(st) {
+  return `
+    <div class="row-flex"><button class="back" data-go="inbox">${ic('left', 's')}收件箱</button><span class="pill p-amber right">待你批</span>
+      <div class="menu-wrap"><button class="ibtn" data-menu>${ic('more')}</button>${st.menu ? `<div class="menu">
+        <button>${ic('hand', 's')}接管（暂停任务）</button><button>${ic('bell', 's')}忽略这个 thread</button><div class="sep"></div>
+        <button class="danger" style="color:var(--coral)">${ic('x', 's')}取消任务</button><button style="color:var(--coral)">${ic('x', 's')}删除记录</button></div>` : ''}</div>
+    </div>
+    <h2 class="title">新版设置页的截图方便发我一下吗？</h2>
+    <div class="chips"><span class="chip">${ava('Ann').replace('class="ava"', 'class="ava" style="width:16px;height:16px;font-size:9px;background:' + COLORS.Ann + '"')} Ann（设计）</span><span class="chip">${SLACK()} 私信</span><span class="chip">${ic('clock', 's')}4 分钟前</span><a class="chip">${ic('out', 's')}在 Slack 打开</a></div>
+    <div class="card verdict"><div class="lbl">${ic('spark', 's')}sidekick 的判断</div>Ann 要设置页的截图做分享。截图在 PR #128 的描述里，直接给链接。</div>
+    <div class="card appr">
+      <div class="hd2"><b>回复草稿</b><span class="muted small">3 分钟前</span><span class="right cost">$0.51</span></div>
+      <textarea class="ta">可以，截图在 PR #128 的描述里：github.com/acme/web/pull/128
+浅色和深色都有，窄屏的在最下面。</textarea>
+      <div class="tip">${ic('info', 's')}<span>理由：她要的是现成的截图，PR 里已经有，给链接最快。</span></div>
+      <div class="tip">${SLACK(13)}<span>Slack 输入框里也有这份草稿，在那边改了发出或删掉，这张卡会自己结掉。</span></div>
+      <div class="acts"><button class="btn pri">${ic('send', 's')}批准发送</button><button class="btn">拒绝…</button><button class="btn ghost right">${ic('terminal', 's')}在 Claude 里继续</button></div>
+    </div>
+    <div class="sec">经过</div>
+    <div class="tl">
+      <div class="tl-i"><div class="t">16:18 · Ann 发来私信</div><div class="quote">新版设置页的截图方便发我一下吗？想放到周会的分享里</div></div>
+      <div class="tl-i"><div class="t">16:18 · 等对话停一分钟，再开始处理</div></div>
+      <div class="tl-i ac"><div class="t">16:19 · 处理了 12 秒 · 6 轮 · sonnet · $0.51</div><button class="logbtn">${ic('right', 's')}看过程</button></div>
+      <div class="tl-i ac"><div class="t">16:19 · 起草了回复，等你批</div></div>
+    </div>`;
+}
+
+/* ---------- connections ---------- */
+function conn(st) {
+  return `
+    <h2 class="title">连接</h2>
+    <p class="lead">消息从哪来、交给谁处理。</p>
+    <div class="card" style="padding:0">
+      <div class="conn-hd"><span class="brandsq" style="background:color-mix(in srgb,#e01e5a 8%,var(--card))">${SLACK(18)}</span><div class="nm"><b>Slack</b><span>私信你和 @你 的消息</span></div><span class="pill p-green">实时 · 已连 52 分钟</span></div>
+      <dl class="kv"><dt>登录</dt><dd class="row-flex">已登录 · Acme 工作区<button class="btn sm ghost right" style="padding:0 4px">重新登录</button></dd><dt>轮询</dt><dd>每 5 分钟兜底 · 下次 16:27</dd><dt>上次采集</dt><dd>16:22 · 新增 1 条 · 1.1 秒</dd></dl>
+      <div class="srow" style="border-top:1px solid var(--line)"><div class="txt"><b>谁来处理</b></div>
+        <div class="segc"><button data-hint="sidekick 自己起草，回复在收件箱等你批。">sidekick</button><button data-hint="Claude 桌面 app 的 Slack inbox 会话接，这里不出审批卡。">桌面 app</button><button class="on" data-hint="T3 Code 里的分诊会话接，再分给处理的会话，这里不出审批卡。">T3 Code</button></div></div>
+      <div class="seg-hint">T3 Code 里的分诊会话接，再分给处理的会话，这里不出审批卡。</div>
+      <div class="srow" style="border-top:1px solid var(--line)"><div class="txt"><b>实时模式 <span class="info" title="连的是 Slack 网页版内部的 websocket，不是官方 API；掉线会自动回退轮询，不漏消息。">${ic('info', 's')}</span></b><span>新消息几秒内就处理</span></div><button class="sw on" data-sw></button></div>
+    </div>
+    <div class="card" style="padding:0">
+      <div class="conn-hd" data-go="linear" style="cursor:pointer"><span class="brandsq" style="background:color-mix(in srgb,var(--linear) 12%,var(--card))">${LINEAR(18)}</span><div class="nm"><b>Linear <span class="new">新</span></b><span>派给 sidekick 的 issue 交给 T3 Code 做</span></div><span class="pill p-green">已连接</span>${ic('right', 'chev')}</div>
+      <dl class="kv"><dt>中转</dt><dd>已连接 3 小时 · 最近事件 16:23</dd><dt>App</dt><dd>token 还剩 29 天，会自动续</dd><dt>谁能派活</dt><dd>2 人 · 团队目录 2 个</dd></dl>
+    </div>
+    <div class="card" style="padding:0">
+      <div class="conn-hd"><span class="brandsq" style="background:var(--bg)">${T3(20)}</span><div class="nm"><b>T3 Code</b><span>Slack 和 Linear 的活都在这里做</span></div><span class="pill p-green">运行中</span></div>
+      <dl class="kv"><dt>分诊会话</dt><dd>在线 · 今天转了 6 条</dd><dt>防睡眠</dt><dd>有会话在跑时不让 Mac 睡</dd></dl>
+    </div>
+    <div class="row-flex small muted" style="margin:12px 4px 0"><span class="ok">${ic('check', 's')}</span>14 项检查正常 · 16:20<button class="btn sm ghost right" data-go="doctor">看诊断</button></div>`;
+}
+
+/* ---------- linear ---------- */
+function linear(st) {
+  const head = `<div class="row-flex"><button class="back" data-go="conn">${ic('left', 's')}连接</button>
+      <div class="segc right" style="transform:scale(.92);transform-origin:right"><button class="${st.linOn ? 'on' : ''}" data-lin="1">已接入</button><button class="${st.linOn ? '' : 'on'}" data-lin="0">还没接</button></div></div>
+    <div class="row-flex" style="margin-top:4px"><span class="brandsq" style="background:color-mix(in srgb,var(--linear) 12%,var(--card))">${LINEAR(20)}</span><div><h2 class="title" style="margin:0">Linear</h2><div class="lead" style="margin:0">在 Linear 把 issue 派给 sidekick，T3 Code 接手去做。</div></div></div>`;
+  if (!st.linOn) return head + `
+    <div class="card agentbox"><div class="row-flex"><b>交给你的 agent 来接</b><span class="pill p-violet right">推荐</span></div>
+      <div class="small muted" style="margin-top:2px">把设置指南发给你本机的 Claude Code，它会一步步带你做完，要密钥时让你自己填。</div>
+      <div class="acts"><button class="btn pri sm">${ic('copy', 's')}复制给 agent 的话</button><button class="btn sm">${ic('book', 's')}看设置指南</button></div></div>
+    <div class="sec">自己接，四步</div>
+    <div class="card" style="padding:0"><div class="steps">
+      <div class="step"><span class="stepn">1</span><div class="txt"><b>部署中转</b><span>在你自己的 Cloudflare 账号里跑一个 Worker，替 Mac 收 Linear 的事件，睡眠时也不丢。</span></div><button class="btn sm">${ic('copy', 's')}复制命令</button></div>
+      <div class="step"><span class="stepn">2</span><div class="txt"><b>建 Linear App</b><span>在 Linear 设置里新建应用，回调地址填中转的地址。</span></div><button class="btn sm">${ic('out', 's')}打开</button></div>
+      <div class="step"><span class="stepn">3</span><div class="txt"><b>填凭证</b><span>Client ID、Client secret、中转地址和中转密钥，只存在本机。</span></div><button class="btn sm">填写</button></div>
+      <div class="step"><span class="stepn">4</span><div class="txt"><b>选谁能派活</b><span>只认名单里的人，别人派的会礼貌拒绝。</span></div></div>
+    </div></div>`;
+  return head + `
+    <div class="statgrid">
+      <div class="stat"><div class="k"><i class="health-d d-ok" style="width:7px;height:7px;border-radius:50%;display:inline-block"></i>中转</div><div class="v">已连接</div><div class="s">3 小时 · 16:23 有事件</div></div>
+      <div class="stat"><div class="k">${ic('key', 's')}App token</div><div class="v">还剩 29 天</div><div class="s">到期前 7 天自动续</div></div>
+      <div class="stat"><div class="k">${ic('inbox', 's')}待处理</div><div class="v">0</div><div class="s">T3 没开时会攒着</div></div>
+    </div>
+    <div class="sec">谁能派活给 sidekick</div>
+    <div class="card" style="padding:12px 0 0"><div class="tchips"><span class="tchip">${ava('Mia').replace('class="ava"', 'class="ava" style="width:16px;height:16px;font-size:9px;background:' + COLORS.Mia + '"')}Mia<span class="x">${ic('x', 's')}</span></span><span class="tchip">${ava('Dana').replace('class="ava"', 'class="ava" style="width:16px;height:16px;font-size:9px;background:' + COLORS.Dana + '"')}Dana<span class="x">${ic('x', 's')}</span></span><span class="tchip add">${ic('plus', 's')}添加</span></div>
+      <div class="seg-hint" style="margin:0">名单外的人派活，会回一句「这个 agent 只接受指定的人派活」。</div></div>
+    <div class="sec">团队交给哪个项目目录</div>
+    <div class="card" style="padding:4px 0">
+      <div class="teamrow"><span class="tkey">APP</span><code class="right" style="margin-left:0;flex:1">~/work/app</code><span class="ok">${ic('check', 's')}</span></div>
+      <div class="teamrow"><span class="tkey">OPS</span><code style="flex:1">~/work/ops</code><span class="warnc small">不是 T3 项目</span></div>
+      <div class="teamrow"><button class="btn sm ghost" style="padding:0">${ic('plus', 's')}加一个团队</button><span class="muted small right">没配的用工作区目录</span></div>
+    </div>
+    <div class="sec">凭证 <span class="muted" style="font-weight:400">· 只存在本机</span></div>
+    <div class="card" style="padding:4px 0">
+      <div class="cred"><span class="k">Client ID</span><span class="v mono">••••••3f2a</span><button class="btn sm ghost">更换</button></div>
+      <div class="cred"><span class="k">Client secret</span><span class="v ok small">已保存</span><button class="btn sm ghost">更换</button></div>
+      <div class="cred"><span class="k">中转地址</span><span class="v mono">relay.&lt;你的子域&gt;.workers.dev</span><button class="btn sm ghost">更换</button></div>
+      <div class="cred"><span class="k">中转密钥</span><span class="v ok small">已保存</span><button class="btn sm ghost">更换</button></div>
+    </div>
+    <div class="row-flex small" style="margin:12px 4px 0"><button class="btn sm">${ic('refresh', 's')}测试连接</button><button class="btn sm ghost">${ic('book', 's')}设置指南</button></div>`;
+}
+
+/* ---------- settings ---------- */
+const gi = (icon, color, label, sub, val, go, extra = '') => `<button class="gi" data-go="${go}"><span class="sq" style="background:${color}">${ic(icon, 's')}</span><span class="lab"><b>${label}${extra}</b>${sub ? `<span>${sub}</span>` : ''}</span><span class="val">${val}</span>${ic('right', 'chev s')}</button>`;
+function settings() {
+  return `
+    <h2 class="title">设置</h2>
+    <div class="glist">
+      ${gi('msg', 'linear-gradient(135deg,#7c5cff,#a78bfa)', '回复方式', '托管、署名、接手表情', '半托管 · 午休全托管', 'replies')}
+      ${gi('filter', 'linear-gradient(135deg,#f59f00,#ffc94d)', '处理哪些消息', '上班时间、跳过的人和频道、合并', '9–20 点', 'x')}
+      ${gi('bell', 'linear-gradient(135deg,#ff6b6b,#ff9a8b)', '通知', '', 'macOS · Slack 私信', 'x')}
+    </div>
+    <div class="glist">
+      ${gi('cpu', 'linear-gradient(135deg,#3b82f6,#60a5fa)', '模型', '派活和 Slack 任务共用', 'sonnet · 默认强度', 'x')}
+      ${gi('terminal', 'linear-gradient(135deg,#12b886,#63e6be)', '在 Claude 里继续', '', 'T3 Code', 'x')}
+      ${gi('folder', 'linear-gradient(135deg,#868e96,#adb5bd)', '工作区', '', '~/work', 'x')}
+    </div>
+    <div class="glist">
+      ${gi('globe', 'linear-gradient(135deg,#15aabf,#66d9e8)', '语言 · Language', '', '跟随系统', 'x')}
+      ${gi('pulse', 'linear-gradient(135deg,#12b886,#38d9a9)', '诊断', '', '<span class="warnc">1 项要看</span>', 'doctor')}
+      ${gi('info', 'linear-gradient(135deg,#495057,#868e96)', '关于', '', 'beta.25', 'x', '<span class="new">有新版</span>')}
+    </div>
+    <div class="row-flex small muted" style="margin:14px 4px 0">sidekick 0.1.0-beta.25 · daemon 运行 3 小时<button class="btn sm ghost right">${ic('refresh', 's')}重启 daemon</button></div>`;
+}
+function replies(st) {
+  return `
+    <button class="back" data-go="settings">${ic('left', 's')}设置</button>
+    <h2 class="title">回复方式</h2>
+    <div class="glist">
+      <div class="optcards">
+        <button class="opt ${st.full ? '' : 'on'}" data-mode-set="semi"><b>${ic('shield', 's')}半托管</b><span>每条回复都等你批了再发</span></button>
+        <button class="opt hot ${st.full ? 'on' : ''}" data-mode-set="full"><b>${ic('zap', 's')}全托管</b><span>直接以你的名义发，每条私信你一份</span></button>
+      </div>
+    </div>
+    <div class="glist">
+      <div class="srow"><div class="txt"><b>定时全托管</b><span>时段内直接发，其余时间等你批，切换时提醒你</span></div><button class="sw on" data-sw></button></div>
+      <div class="tchips"><span class="tchip">${ic('clock', 's')}12:00 – 13:30<span class="x">${ic('x', 's')}</span></span><span class="tchip add">${ic('plus', 's')}加时段</span></div>
+      <div class="srow"><div class="txt"><b>周末也按时段</b></div><button class="sw" data-sw></button></div>
+    </div>
+    <div class="glist">
+      <div class="srow"><div class="txt"><b>回复带署名行 <span class="info" title="你在 Slack 里自己把草稿发出去的不带。">${ic('info', 's')}</span></b><span>让对方知道这是 sidekick 起草的</span></div><button class="sw on" data-sw></button></div>
+      <div class="slackmsg"><div class="sig">🗣️ Drafted by sidekick · approved by me</div>可以，截图在 PR #128 的描述里。</div>
+      <div class="srow" style="border-top:1px solid var(--line)"><div class="txt"><b>确认要回时点表情</b><span>以你的名义点，「谢谢」「好的」这类不点</span></div><span class="sel">👀 :eyes:</span><button class="sw on" data-sw></button></div>
+    </div>`;
+}
+function doctor() {
+  const ok = (n, d) => `<div class="chk"><span class="ico" style="background:var(--green)">✓</span><div class="txt"><b>${n}</b><span>${d}</span></div></div>`;
+  return `
+    <button class="back" data-go="settings">${ic('left', 's')}设置</button>
+    <div class="row-flex"><h2 class="title">诊断</h2><button class="btn sm right">${ic('refresh', 's')}重新检查</button></div>
+    <p class="lead">16:20 的结果。启动时、每 6 小时、采集出错后会自己跑。</p>
+    <div class="glist">
+      <div class="chk"><span class="ico" style="background:var(--amber)">!</span><div class="txt"><b>Linear 团队目录</b><span>OPS 的目录 ~/work/ops 不是 T3 Code 的项目，派到 OPS 的活会失败。</span>
+        <div class="fix"><span class="small">→ 在 T3 Code 里把这个目录加成项目</span><button class="btn sm right">${ic('out', 's')}打开 T3</button></div></div></div>
+    </div>
+    <div class="sec">其余 13 项正常</div>
+    <div class="glist">
+      ${ok('常驻服务', 'beta.25 在跑，开机自动启动')}${ok('Slack 登录', '有效')}${ok('实时连接', '已连 52 分钟')}${ok('Linear App', 'token 还剩 29 天')}${ok('中转', '已连接，0 条在等')}${ok('T3 Code', '运行中，工作区是它的项目')}
+      <button class="gi" style="justify-content:center;color:var(--muted)">再看 7 项</button>
+    </div>`;
+}
+
+/* ---------- persona ---------- */
+function persona(st) {
+  return `
+    <h2 class="title">分身</h2>
+    <p class="lead">处理每条消息前都会先读：你是谁、管什么、怎么说话、哪些事不能替你答应。</p>
+    <div class="card agentbox"><div class="row-flex"><b>让你自己的 agent 来写</b></div>
+      <div class="small muted" style="margin-top:2px">它会先读现有内容和你最近改过、拒绝过的 3 条回复，查不到的一次问你一个问题。</div>
+      <div class="acts"><button class="btn pri sm">${ic('copy', 's')}复制 prompt</button><button class="btn sm ghost">agent 改完了，重新加载</button></div></div>
+    <div class="ftabs"><button class="on">persona.md</button><button>boundaries.md •</button><span class="right small muted" style="align-self:center">已保存 16:02</span></div>
+    <textarea class="editor"># 我是谁
+产品工程师，负责结账和设置页。
+
+# 怎么回话
+- 先给结论，再给出处
+- 中文，简短，不寒暄
+
+# 不替我答应
+- 排期、上线时间
+- 权限、价格</textarea>
+    <div class="acts" style="margin-top:8px"><button class="btn pri sm">保存</button><button class="btn sm ghost">撤销修改</button><span class="small muted">⌘S 保存</span></div>
+    <div class="sec">${ic('play', 's')}试跑</div>
+    <div class="card">
+      <div class="small muted">挑一条最近的消息走一遍，只看它会怎么判断，不建草稿、不发出。</div>
+      <div class="row-flex" style="margin-top:8px"><span class="sel" style="flex:1;overflow:hidden;text-overflow:ellipsis">3 分钟前 · Ann：新版设置页的截图方便发我…</span><button class="btn pri sm">${ic('play', 's')}试跑</button></div>
+      <div class="trial-res"><div class="row-flex"><span class="pill p-green">会回复</span><span class="cost right">14 秒 · $0.09</span></div>
+        <div style="margin-top:6px">她要现成的截图，给 PR #128 的链接。</div>
+        <div class="draft" style="margin-top:6px"><span class="lbl">会这样回</span>可以，截图在 PR #128 的描述里，浅色深色都有。</div></div>
+    </div>`;
+}
+
+/* ---------- onboarding ---------- */
+function onboard() {
+  return `
+    <div class="card gs">
+      <div class="row-flex"><h3>👋 开始用 sidekick</h3><span class="right small muted">1 / 3</span></div>
+      <div class="bar"><i style="width:33%"></i></div>
+      <div class="steps" style="padding:4px 0 0">
+        <div class="step"><span class="stepn done">${ic('check', 's')}</span><div class="txt"><b>选工作区</b><span>~/work</span></div></div>
+        <div class="step"><span class="stepn">2</span><div class="txt"><b>登录 Slack</b><span>会开一个单独的 Chrome 窗口，在里面登录一次。</span></div><button class="btn pri sm">登录 Slack</button></div>
+        <div class="step"><span class="stepn">3</span><div class="txt"><b>写分身</b><span>你是谁、怎么回话。可以交给你自己的 agent 写。</span></div><button class="btn sm" data-go="persona">去写</button></div>
+        <div class="step"><span class="stepn" style="background:var(--bg);color:var(--faint)">+</span><div class="txt"><b>接 Linear <span class="muted" style="font-weight:400">（可选）</span></b><span>在 Linear 把 issue 派给 sidekick。</span></div><button class="btn sm ghost" data-go="linear">看看</button></div>
+      </div>
+    </div>
+    <div class="empty">
+      <svg viewBox="0 0 120 90"><rect x="18" y="22" width="84" height="56" rx="12" fill="var(--soft)"/><rect x="30" y="36" width="44" height="7" rx="3.5" fill="var(--accent)" opacity=".35"/><rect x="30" y="50" width="60" height="7" rx="3.5" fill="var(--accent)" opacity=".2"/><circle cx="96" cy="22" r="12" fill="url(#lg)"/><path d="M91 22l3.5 3.5L101 19" stroke="#fff" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <b>收件箱是空的</b>
+      私信你、@你的 Slack 消息会出现在这里。<br/>也可以在上面派个活试试。
+    </div>`;
+}
+
+/* ---------- shell ---------- */
+const SCREENS = { inbox, detail, conn, linear, settings, replies, doctor, persona, onboard };
+const TAB_OF = { inbox: 'inbox', detail: 'inbox', onboard: 'inbox', conn: 'conn', linear: 'conn', persona: 'persona', settings: 'settings', replies: 'settings', doctor: 'settings' };
+function header(st) {
+  const onboarding = st.screen === 'onboard';
+  return `<header class="hd"><div class="brand">${LOGO}<b>sidekick</b><span class="prof">work</span></div>
+    <div class="hd-r">
+      <button class="health" data-go="conn" title="连接状态">Slack<i class="${onboarding ? 'd-off' : 'd-ok'}"></i>${onboarding ? '' : `<span style="margin-left:4px">Linear</span><i class="d-ok"></i>`}</button>
+      ${onboarding ? '' : `<button class="mode" data-mode title="点一下切换托管模式">${ic(st.full ? 'zap' : 'shield', 's')}${st.full ? '全托管' : '半托管'}</button>`}
+      <button class="ibtn" title="在独立窗口打开">${ic('window')}</button>
+    </div></header>
+    ${st.full ? `<div class="fullbar">${ic('zap', 's')}到 13:30 前，回复会直接以你的名义发出<button data-mode>改回半托管</button></div>` : ''}`;
+}
+function tabbar(st) {
+  const cur = TAB_OF[st.screen];
+  const onboarding = st.screen === 'onboard';
+  const t = (id, icon, label, badge) => `<button class="${cur === id ? 'on' : ''}" data-go="${id === 'inbox' && onboarding ? 'onboard' : id}">${ic(icon, 'l')}${label}${badge}</button>`;
+  return `<nav class="tabbar">${t('inbox', 'inbox', '收件箱', onboarding ? '' : '<span class="bdg">3</span>')}${t('conn', 'link', '连接', '')}${t('persona', 'user', '分身', '')}${t('settings', 'sliders', '设置', onboarding ? '' : '<span class="bdg dot"></span>')}</nav>`;
+}
+function draw(el, keepScroll) {
+  const st = el._st;
+  const prev = el.querySelector('.body');
+  const top = keepScroll && prev ? prev.scrollTop : 0;
+  el.innerHTML = `<div class="pop ${st.full ? 'is-full' : ''}">${header(st)}<div class="body">${SCREENS[st.screen](st)}</div>${tabbar(st)}${st.toast ? `<div class="toast">${st.toast}</div>` : ''}</div>`;
+  el.querySelector('.body').scrollTop = top;
+  st.toast = '';
+}
+function mount(el, screen) {
+  el._st = { screen, seg: 'todo', full: false, approved: new Set(), editing: null, denying: null, menu: false, linOn: true, toast: '' };
+  draw(el);
+  el.addEventListener('click', (e) => {
+    const st = el._st;
+    const q = (sel) => e.target.closest(sel);
+    let b;
+    if ((b = q('[data-sw]'))) { b.classList.toggle('on'); return; }
+    if ((b = q('.segc button[data-hint]'))) { b.parentElement.querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b)); const h = b.closest('.card').querySelector('.seg-hint'); if (h) h.textContent = b.dataset.hint; return; }
+    if ((b = q('.ftabs button'))) { b.parentElement.querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b)); return; }
+    if ((b = q('[data-seg]'))) { st.seg = b.dataset.seg; st.editing = st.denying = null; return draw(el, true); }
+    if ((b = q('[data-approve]'))) { st.approved.add(b.dataset.approve); st.editing = null; st.toast = '已批准，正在发送'; return draw(el, true); }
+    if ((b = q('[data-edit]'))) { st.editing = b.dataset.edit; st.denying = null; return draw(el, true); }
+    if ((b = q('[data-deny]'))) { st.denying = b.dataset.deny; st.editing = null; return draw(el, true); }
+    if ((b = q('[data-deny-ok]'))) { st.approved.add(b.dataset.denyOk); st.denying = null; st.toast = '已拒绝，会按意见重做'; return draw(el, true); }
+    if ((b = q('[data-cancel]'))) { st.editing = st.denying = null; return draw(el, true); }
+    if ((b = q('[data-menu]'))) { st.menu = !st.menu; return draw(el, true); }
+    if ((b = q('[data-mode]'))) { st.full = !st.full; return draw(el, true); }
+    if ((b = q('[data-mode-set]'))) { st.full = b.dataset.modeSet === 'full'; return draw(el, true); }
+    if ((b = q('[data-lin]'))) { st.linOn = b.dataset.lin === '1'; return draw(el, true); }
+    if ((b = q('[data-go]'))) {
+      const go = b.dataset.go;
+      if (!SCREENS[go]) { st.toast = '这页稿里没画，结构同「回复方式」'; return draw(el, true); }
+      st.screen = go; st.menu = false; return draw(el);
+    }
+    if (st.menu && !q('.menu')) { st.menu = false; draw(el, true); }
+  });
+}
+
+const SHOTS = [
+  ['inbox', '收件箱', '要你批的直接在卡片上批'],
+  ['detail', '任务详情', '判断 → 草稿 → 经过，次要操作收进 ⋯'],
+  ['conn', '连接', 'Slack / Linear / T3 Code 各一张卡'],
+  ['linear', 'Linear', '右上角切「已接入 / 还没接」'],
+  ['settings', '设置', '三组目录，右边是当前值'],
+  ['replies', '设置 › 回复方式', '托管模式用两张选项卡'],
+  ['persona', '分身', '写法不变，配色和层次重排'],
+  ['onboard', '第一次打开', '引导卡 + 空状态'],
+];
+const gal = document.getElementById('gallery');
+SHOTS.forEach(([screen, name, desc], i) => {
+  const shot = document.createElement('div');
+  shot.className = 'shot';
+  shot.innerHTML = `<div class="cap"><span class="n">${i + 1}</span><b>${name}</b><span>${desc}</span></div><div class="frame"></div>`;
+  gal.appendChild(shot);
+  mount(shot.querySelector('.frame'), screen);
+});
+document.getElementById('themes').addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  if (b.id === 'darkbtn') { document.body.classList.toggle('dark'); b.classList.toggle('on'); return; }
+  document.body.dataset.theme = b.dataset.theme;
+  document.querySelectorAll('#themes button[data-theme]').forEach((x) => x.classList.toggle('on', x === b));
+});
+</script>
+</body>
+</html>

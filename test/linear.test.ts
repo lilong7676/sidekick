@@ -66,6 +66,9 @@ function fakeLinear(sessions: Record<string, SessionView>) {
     async viewer() {
       return { id: APP, name: "Sidekick", app: true, organization: { id: "org", name: "Acme", urlKey: "acme" } };
     },
+    async users(ids) {
+      return ids.map((id) => ({ id, name: `name of ${id}`, email: null }));
+    },
   };
   return { api, said, updates, state, sessions };
 }
@@ -179,6 +182,13 @@ describe("processLinear: created", () => {
     expect(r.done[0]!.outcome).toBe("skipped: session stopping");
     expect(linear.said).toEqual([]);
     expect(t3.calls).toEqual([]);
+  });
+
+  test("the event keeps what the issue is and who asked, for the panel's list", async () => {
+    const { db, opts } = setup();
+    keepBell(db, bell());
+    await processLinear(db, opts());
+    expect(rows(db)[0]).toMatchObject({ issue_key: "ENG-1", issue_title: "Fix the  login", issue_url: "https://linear.app/acme/issue/ENG-1", user_name: "Mia" });
   });
 
   test("a delegation withdrawn while the Mac slept is closed in Linear, not started", async () => {

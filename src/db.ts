@@ -156,6 +156,12 @@ export interface LinearEventRow {
   failing_since: number | null;
   /** Why the last try did not finish. */
   error: string | null;
+  /** For the panel's list (linear.ts handle): the issue, as read when the event was handled. */
+  issue_key: string | null;
+  issue_title: string | null;
+  issue_url: string | null;
+  /** Who asked: the prompt's author, else the session's creator. */
+  user_name: string | null;
 }
 
 export interface TaskRow {
@@ -386,7 +392,11 @@ export function openDb(stateDir: string): Database {
       thread_id        TEXT,
       tries            INTEGER NOT NULL DEFAULT 0,
       failing_since    INTEGER,
-      error            TEXT
+      error            TEXT,
+      issue_key        TEXT,
+      issue_title      TEXT,
+      issue_url        TEXT,
+      user_name        TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_linear_events_open ON linear_events(done_at, id);
     CREATE INDEX IF NOT EXISTS idx_linear_events_session ON linear_events(session_id, id);
@@ -404,6 +414,10 @@ export function openDb(stateDir: string): Database {
     if (!taskColumns.includes(col)) db.exec(`ALTER TABLE tasks ADD COLUMN ${col} INTEGER`);
   }
   if (!taskColumns.includes("tool_set")) db.exec("ALTER TABLE tasks ADD COLUMN tool_set TEXT");
+  const linearColumns = (db.prepare("PRAGMA table_info(linear_events)").all() as Array<{ name: string }>).map((c) => c.name);
+  for (const col of ["issue_key", "issue_title", "issue_url", "user_name"]) {
+    if (!linearColumns.includes(col)) db.exec(`ALTER TABLE linear_events ADD COLUMN ${col} TEXT`);
+  }
   return db;
 }
 

@@ -11,13 +11,13 @@
 <p align="center"><b>English</b> · <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
-  <img src="docs/images/tasks.png" width="400" alt="Task list: a running task, two replies waiting for approval, one that needs you, one done">
-  <img src="docs/images/approval.png" width="400" alt="A reply approval card: the agent's conclusion, the draft, its reason, and Approve / Deny">
+  <img src="docs/images/inbox.png" width="400" alt="Inbox: two replies waiting for approval right on their cards, each with the agent's conclusion, the draft and its reason">
+  <img src="docs/images/approval.png" width="400" alt="A task: the agent's conclusion, the reply draft to edit or approve, its reason, and Continue in Claude">
 </p>
 
 sidekick watches your Slack DMs and the messages that @-mention you. For each one, an agent running on [Claude Code](https://code.claude.com) decides whether you need to reply, checks the facts (it can read your code), and drafts the reply. You approve it in the panel, or edit and send it from Slack yourself.
 
-> The interface follows your Mac's language, English or Chinese; switch it at the top of Settings. What the agent writes for you (conclusions, reasons, summaries) is in Chinese for now, and its Slack replies follow the language of the conversation.
+> The interface follows your Mac's language, English or Chinese; switch it in Settings → Language. What the agent writes for you (conclusions, reasons, summaries) is in Chinese for now, and its Slack replies follow the language of the conversation.
 
 ## How it works
 
@@ -70,19 +70,22 @@ Left-click ✨ for the panel; right-click for a separate window, restarting the 
 
 A busy thread you are done with: open its task and click "Mute thread". New messages there are still recorded with the task but never handled, until you unmute it.
 
-Slack is polled every 5 minutes. Realtime mode (Settings → Slack) handles new messages within seconds over Slack web's own websocket, and falls back to polling when that misbehaves.
+Slack is polled every 5 minutes. Realtime mode (Connections → Slack) handles new messages within seconds over Slack web's own websocket, and falls back to polling when that misbehaves.
 
-### Settings
+### Connections and settings
 
-<img src="docs/images/settings.png" width="400" alt="Settings: reply mode, the signature line and scheduled full auto; Slack connection, sign-in and realtime mode">
+<p align="center">
+  <img src="docs/images/connections.png" width="400" alt="Connections: Slack with realtime mode, sign-in and who handles it; Linear and its relay">
+  <img src="docs/images/settings.png" width="400" alt="Settings: replies, which messages, notifications, model, Continue in Claude, workspace, language, diagnostics">
+</p>
+
+Connections has a card for each place work comes from or goes to: Slack (sign-in, realtime mode, polling, who handles it), Linear (who may hand work over, which project each team's issues run in, the relay and credentials) and T3 Code.
 
 In Settings you can:
 
 - switch the interface language: follow the system, 中文 or English (Language);
-- turn full auto on a schedule (Scheduled full auto), e.g. 12:00–13:30 on weekdays;
-- turn the signature line off (Signature line);
-- set how long a conversation keeps its task (Follow-ups in a conversation): a thread with no time limit and a DM for 2 hours by default;
-- set which messages to skip and the working hours (Which messages);
+- turn full auto on a schedule, e.g. 12:00–13:30 on weekdays, or turn the signature line off (Replies);
+- set which messages to skip, the working hours, and how long a conversation keeps its task: a thread with no time limit and a DM for 2 hours by default (Which messages);
 - set which notifications you get: macOS notifications, and a Slack DM to yourself that reaches your phone (Notifications);
 - choose where "Continue in Claude" opens: the Claude desktop app or Terminal (Continue in Claude).
 

@@ -16,7 +16,7 @@ import { cachedMe, collectSlack, draftById, parsePermalink } from "./slack.ts";
 import { inboxSkip, intakeSlack, isClosing } from "./intake.ts";
 import { claim, CLAIM_LOOKBACK_SEC, deskGuide, deskReply, type DeskTarget, dmTarget, eventLine, INBOX, INBOX_MAX_CONVERSATIONS, poll, type Poll, release, REPLY_WAIT_MS, threadKey, threadTarget, WAIT_POLL_MS } from "./desk.ts";
 import { claimForT3, feedback, route, TRIAGE_TIMEOUT_MS } from "./t3.ts";
-import { type ActivityContent, LINEAR_FILE, linearApi, linearGuide, loadLinearStore, saveLinearStore, sessionOfThread, showSession, stoppedSession } from "./linear.ts";
+import { type ActivityContent, isCredential, LINEAR_FILE, linearApi, linearGuide, loadLinearStore, sessionOfThread, setCredential, setLinearAccess, showSession, stoppedSession } from "./linear.ts";
 import { acknowledge } from "./pickup.ts";
 import { recordProposal, REPLY_KINDS, replyKind } from "./proposals.ts";
 import { startTaskRun } from "./handle.ts";
@@ -84,6 +84,8 @@ const help = () => t(`sidekick — 本机的 agent 调度器
   sidekick linear show [--session <id>]   打印本会话的 Linear issue、评论和 session 历史（从 T3CODE_THREAD_ID 认出 session）
   sidekick linear say --type thought|elicitation|response|error --body-file <文件>   在本会话的 Linear session 里发一条 activity；--type action 时用 --action <在做什么> --parameter <对象> [--result-file <文件>]
   sidekick linear set clientId|clientSecret|relayUrl|relayToken   从 stdin 读值，存进 ~/.config/sidekick/linear.json（0600）
+  sidekick linear allow [<邮箱或用户 id>…]   谁派的活接（整份替换；不带参数打印现在的名单）；面板 连接 → Linear 里也能改
+  sidekick linear team <KEY> [<目录>]   这个 team 的 issue 在哪个 T3 项目里开会话；不带目录就删掉，用回工作区
   sidekick linear whoami [--org-id]    用存着的 client id / secret 换 token，打印 app 和 workspace（--org-id 只打印 workspace id，给 relay 的 secret 用）
   sidekick setup <文件夹>              用这个文件夹当工作区：没有 sidekick/profile.yaml 的按模板建好，之后重启 daemon
   sidekick doctor                      体检：每一项不通过都给出修法（菜单栏面板 → 设置 → 诊断 是同一套）
@@ -119,6 +121,8 @@ const help = () => t(`sidekick — 本机的 agent 调度器
   sidekick linear show [--session <id>]   Print this thread's Linear issue, comments and session history (the session comes from T3CODE_THREAD_ID)
   sidekick linear say --type thought|elicitation|response|error --body-file <file>   Post an activity in this thread's Linear session; with --type action, --action <doing what> --parameter <on what> [--result-file <file>]
   sidekick linear set clientId|clientSecret|relayUrl|relayToken   Read the value from stdin into ~/.config/sidekick/linear.json (0600)
+  sidekick linear allow [<email or user id>…]   Whose work is taken (replaces the list; with none, prints it); also in the panel under Connections → Linear
+  sidekick linear team <KEY> [<folder>]   The T3 project a team's issues start threads in; with no folder, removed (back to the workspace)
   sidekick linear whoami [--org-id]    Get a token with the saved client id / secret and print the app and the workspace (--org-id: only the workspace id, for the relay's secret)
   sidekick setup <folder>              Use this folder as the workspace: one without sidekick/profile.yaml gets one from the templates; restart the daemon afterwards
   sidekick doctor                      Diagnostics: every failing check says how to fix it (same as menu bar panel → Settings → Diagnostics)
@@ -468,18 +472,30 @@ async function linearCommand(): Promise<void> {
   const sub = argv[1];
   if (sub === "guide") return void process.stdout.write(linearGuide());
   if (sub === "set") {
-    const key = argv[2] as "clientId" | "clientSecret" | "relayUrl" | "relayToken";
-    if (!["clientId", "clientSecret", "relayUrl", "relayToken"].includes(key)) {
+    const key = argv[2];
+    if (!isCredential(key)) {
       throw new Error(t("用法：sidekick linear set clientId|clientSecret|relayUrl|relayToken < 存着值的文件", "Usage: sidekick linear set clientId|clientSecret|relayUrl|relayToken < file holding the value"));
     }
-    const value = (await Bun.stdin.text()).trim();
-    if (!value || /\s/.test(value)) throw new Error(t("stdin 里没有值（或者带了空白）", "No value on stdin (or it has spaces in it)"));
-    if (key === "relayUrl" && !/^https:\/\/[^/\s]+\/?$/.test(value)) throw new Error(t("relayUrl 要写 Worker 的根地址，比如 https://sidekick-relay.<子域>.workers.dev", "relayUrl is the Worker's root address, e.g. https://sidekick-relay.<subdomain>.workers.dev"));
-    const store = loadLinearStore();
-    // Another app's id or secret: the token got with the old one is no longer this app's.
-    const next = { ...store, [key]: value, ...(key === "clientId" || key === "clientSecret" ? { accessToken: undefined, expiresAt: undefined } : {}) };
-    saveLinearStore(next);
+    setCredential(key, await Bun.stdin.text());
     console.log(t(`${key} 已存进 ${LINEAR_FILE}`, `${key} saved in ${LINEAR_FILE}`));
+    return;
+  }
+  if (sub === "allow") {
+    const who = argv.slice(2).filter((a) => !a.startsWith("--"));
+    if (who.length) setLinearAccess({ allow: who });
+    const allow = loadLinearStore().allow ?? [];
+    console.log(allow.length ? allow.join("\n") : t("允许名单是空的：谁派的活都会被婉拒", "The allow list is empty: everyone's work is turned down"));
+    return;
+  }
+  if (sub === "team") {
+    const key = argv[2];
+    const dir = argv[3];
+    if (!key) throw new Error(t("用法：sidekick linear team <KEY> [<目录>]", "Usage: sidekick linear team <KEY> [<folder>]"));
+    const teams = { ...(loadLinearStore().teams ?? {}) };
+    if (dir) teams[key] = dir;
+    else delete teams[key];
+    setLinearAccess({ teams });
+    console.log(dir ? t(`${key} 的 issue 在 ${dir} 开会话`, `${key} issues start threads in ${dir}`) : t(`${key} 用回工作区`, `${key} is back to the workspace`));
     return;
   }
   if (sub === "whoami") {

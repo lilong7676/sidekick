@@ -7,11 +7,12 @@
 //   doorbell only           what the thread works from is read back from Linear (the session, its issue and
 //                           prompt), as it is now: a session stopped or a delegation withdrawn while the
 //                           Mac slept is not started.
-//   allow list              only those in the profile's linear.allow may hand work over. Anyone else's
-//                           session gets a polite `response` and nothing else; their follow-ups are ignored.
+//   allow list              only those on the allow list (linear.json, set in the panel) may hand work over.
+//                           Anyone else's session gets a polite `response` and nothing else; their
+//                           follow-ups are ignored.
 //   one session, one thread no triage: I handed it over myself. The conversation key is linear:<session id>
-//                           in t3_threads; the thread starts in the project linear.teams names for the
-//                           issue's team, else in the workspace. A follow-up (`prompted`) goes to the same
+//                           in t3_threads; the thread starts in the project `teams` names for the issue's
+//                           team, else in the workspace. A follow-up (`prompted`) goes to the same
 //                           thread as a new turn; an archived thread gets a new one, told where the old was.
 //   answered first          a `thought` goes to Linear before the thread starts, so the session shows it
 //                           was picked up; answered_at keeps a retry from saying it twice.
@@ -28,13 +29,19 @@ import type { Database } from "bun:sqlite";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { LinearEventRow } from "./db.ts";
+import { z } from "zod";
+import { t } from "./i18n.ts";
 import type { RelayView } from "./relay.ts";
 import { shellQuote } from "./runner.ts";
 import { sendTo, startThread, t3Down, t3Exec, type T3Exec, type T3Run } from "./t3.ts";
-import { clip, HOME, SELF } from "./util.ts";
+import { clip, expandHome, HOME, SELF } from "./util.ts";
 import guide from "../templates/linear.md" with { type: "text" };
 
-/** Linear credentials and the relay's address (0600), outside the workspace. */
+/**
+ * Linear on this Mac (0600), outside the workspace: the credentials, the relay's address, who may hand
+ * work over and which project each team's issues go to. The last two are mine and name folders here, so
+ * they are not in the workspace's profile.yaml, which others may share.
+ */
 export const LINEAR_FILE = join(HOME, ".config/sidekick/linear.json");
 const API = "https://api.linear.app/graphql";
 const TOKEN_URL = "https://api.linear.app/oauth/token";
@@ -59,6 +66,93 @@ export interface LinearStore {
   relayToken?: string;
   /** Phase 5.2 (@me): reads my own notifications. */
   personalApiKey?: string;
+  /** Who may hand sidekick work: Linear user ids or emails. Anyone else is turned down in Linear. */
+  allow?: string[];
+  /** Team key → the T3 Code project (its directory) the team's issues start threads in. Not listed: the workspace. */
+  teams?: Record<string, string>;
+}
+
+/** Linear is on once any of its credentials is saved (`sidekick linear set`, or the panel). */
+export const linearOn = (s: LinearStore): boolean => Boolean(s.clientId || s.clientSecret || s.relayUrl || s.relayToken);
+
+export interface LinearAccess { allow: string[]; teams: Record<string, string> }
+
+/** Who may hand work over, and each team's project (folders expanded). Read on every pass: the panel changes it. */
+export function linearAccess(s: LinearStore): LinearAccess {
+  return { allow: s.allow ?? [], teams: Object.fromEntries(Object.entries(s.teams ?? {}).map(([key, dir]) => [key, expandHome(dir)])) };
+}
+
+export const CREDENTIALS = ["clientId", "clientSecret", "relayUrl", "relayToken"] as const;
+export type Credential = (typeof CREDENTIALS)[number];
+export const isCredential = (k: unknown): k is Credential => CREDENTIALS.includes(k as Credential);
+
+/** Save one credential. Another app's id or secret drops the token got with the old one. */
+export function setCredential(key: Credential, raw: string, file = LINEAR_FILE): LinearStore {
+  const value = raw.trim();
+  if (!value || /\s/.test(value)) throw new Error(t("值是空的，或者带了空白", "The value is empty or has spaces in it"));
+  if (value.length > 1000) throw new Error(t("值太长了", "The value is too long"));
+  if (key === "relayUrl" && !/^https:\/\/[^/\s]+\/?$/.test(value)) {
+    throw new Error(t("relayUrl 要写 Worker 的根地址，比如 https://sidekick-relay.<子域>.workers.dev", "relayUrl is the Worker's root address, e.g. https://sidekick-relay.<subdomain>.workers.dev"));
+  }
+  const store = loadLinearStore(file);
+  const next: LinearStore = { ...store, [key]: value };
+  if (key === "clientId" || key === "clientSecret") {
+    delete next.accessToken;
+    delete next.expiresAt;
+    delete next.scope;
+  }
+  saveLinearStore(next, file);
+  return next;
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const AccessSchema = z.object({
+  allow: z.array(z.string().trim().refine((v) => UUID.test(v) || EMAIL.test(v), { error: () => t("写 Linear 邮箱或用户 id", "Write a Linear email or user id") })).max(50).optional(),
+  teams: z.record(
+    z.string().regex(/^[A-Z0-9_]{1,10}$/, { error: () => t("team key 是 ENG 这样的大写字母", "A team key is capitals, such as ENG") }),
+    z.string().trim().min(1).max(500).refine((d) => d.startsWith("/") || d.startsWith("~/"), { error: () => t("目录要写绝对路径或 ~/ 开头", "A folder must be an absolute path or start with ~/") }),
+  ).refine((m) => Object.keys(m).length <= 30).optional(),
+});
+
+/** Change who may hand work over and the teams' projects (the panel, `sidekick linear allow / team`). */
+export function setLinearAccess(patch: { allow?: unknown; teams?: unknown }, file = LINEAR_FILE): LinearStore {
+  const parsed = AccessSchema.safeParse(patch);
+  if (!parsed.success) throw new Error(z.prettifyError(parsed.error));
+  const store = loadLinearStore(file);
+  const next: LinearStore = { ...store };
+  if (parsed.data.allow) {
+    const seen = new Set<string>();
+    next.allow = parsed.data.allow.filter((v) => !seen.has(v.toLowerCase()) && Boolean(seen.add(v.toLowerCase())));
+  }
+  if (parsed.data.teams) next.teams = parsed.data.teams;
+  saveLinearStore(next, file);
+  return next;
+}
+
+/** What the panel may see of linear.json: never a secret, only whether it is saved. */
+export interface LinearView {
+  on: boolean;
+  saved: Record<Credential, boolean>;
+  /** The client id's last four characters. */
+  clientIdTail: string | null;
+  relayUrl: string | null;
+  tokenExpiresAt: number | null;
+  allow: string[];
+  /** As saved (~/ kept). */
+  teams: Record<string, string>;
+}
+
+export function linearView(s: LinearStore): LinearView {
+  return {
+    on: linearOn(s),
+    saved: { clientId: Boolean(s.clientId), clientSecret: Boolean(s.clientSecret), relayUrl: Boolean(s.relayUrl), relayToken: Boolean(s.relayToken) },
+    clientIdTail: s.clientId ? s.clientId.slice(-4) : null,
+    relayUrl: s.relayUrl ?? null,
+    tokenExpiresAt: s.accessToken ? s.expiresAt ?? null : null,
+    allow: s.allow ?? [],
+    teams: s.teams ?? {},
+  };
 }
 
 export function loadLinearStore(file = LINEAR_FILE): LinearStore {
@@ -128,6 +222,8 @@ export interface LinearApi {
   updateIssue(id: string, input: { stateId?: string; delegateId?: string }): Promise<void>;
   /** Who the app is, and the workspace. */
   viewer(): Promise<{ id: string; name: string; app: boolean; organization: { id: string; name: string; urlKey: string } }>;
+  /** People by user id, for the panel's allow list. */
+  users(ids: string[]): Promise<Array<{ id: string; name: string; email: string | null }>>;
 }
 
 const SESSION_QUERY = `query($id: String!) { agentSession(id: $id) {
@@ -282,6 +378,12 @@ export function linearApi(o: { file?: string; fetch?: Fetch } = {}): LinearApi {
         `{ viewer { id name app } organization { id name urlKey } }`, {});
       return { ...d.viewer, organization: d.organization };
     },
+    async users(ids) {
+      if (!ids.length) return [];
+      const d = await gql<{ users: { nodes: Array<{ id: string; name: string; email: string | null }> } }>(
+        `query($ids: [ID!]) { users(filter: { id: { in: $ids } }, first: 50) { nodes { id name email } } }`, { ids });
+      return d.users.nodes;
+    },
   };
 }
 
@@ -329,7 +431,7 @@ export function stoppedSession(db: Database, sessionId: string): boolean {
   return last?.signal === "stop";
 }
 
-/** Someone in the profile's linear.allow (by Linear user id or email). */
+/** Someone on the allow list (by Linear user id or email). */
 export function allowed(allow: string[], user: { id: string; email: string | null } | null): boolean {
   if (!user) return false;
   const email = user.email?.toLowerCase();
@@ -467,6 +569,10 @@ async function handle(db: Database, row: LinearEventRow, o: LinearOptions, now: 
   const view = await o.api.session(row.session_id);
   if (!view) return { outcome: "skipped: session gone", thread: null };
   const mapped = threadOf(db, row.session_id);
+  // For the panel's list: what the session is about and who started it.
+  const by = view.activities.find((a) => a.id === row.activity_id)?.user?.name ?? view.creator?.name ?? null;
+  db.prepare("UPDATE linear_events SET issue_key = ?, issue_title = ?, issue_url = ?, user_name = ? WHERE id = ?")
+    .run(view.issue?.identifier ?? null, view.issue?.title ?? null, view.issue?.url ?? null, by, row.id);
 
   if (row.signal === "stop") {
     if (!row.answered_at && view.status !== "complete") await o.api.say(row.session_id, { type: "response", body: "已停止。" });

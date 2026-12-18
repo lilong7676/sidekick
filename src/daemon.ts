@@ -21,7 +21,7 @@ import { cachedMe, collectSlack, collectWatched, dmSelf, keepSocketMessage, myFi
 import { settleProposals } from "./proposals.ts";
 import { claimOf, type DeskStatus, INBOX_STALE_MS, inboxBacklog, inboxHeld, strandedInbox, WATCH_POLL_MS, WATCH_SAFETY_MS, watchedThreads } from "./desk.ts";
 import { dispatchT3, KeepAwake, releaseT3Claims, sidekickThreadsRunning } from "./t3.ts";
-import { keepBell, linearApi, type LinearStatus, loadLinearStore, processLinear, waitingEvents } from "./linear.ts";
+import { keepBell, linearAccess, linearApi, linearOn, type LinearStatus, loadLinearStore, processLinear, waitingEvents } from "./linear.ts";
 import { Relay } from "./relay.ts";
 import { inboxSkip, intakeSlack } from "./intake.ts";
 import { startTaskRun } from "./handle.ts";
@@ -193,15 +193,17 @@ export async function runDaemon(profiles: Profile[], opts: DaemonOptions = {}): 
 
   // Linear (plan §4「Linear」): the relay pushes agent session events. Each is kept in the ledger and acked,
   // then handed over at once (linear.ts); what could not go is tried again each tick. One pass at a time.
-  const linearProfile = first.profile.linear;
-  const linearStore = linearProfile ? loadLinearStore() : {};
+  // On once linear.json holds a credential; the relay is connected at start, so a new relay address or
+  // token takes a restart. Who may hand work over and the teams' projects are read on every pass.
+  const linearStore = loadLinearStore();
+  const linearEnabled = linearOn(linearStore);
   const linear = linearApi();
   let linearFailure: string | null = null;
   let linearToldAt = 0;
   let linearRunning: Promise<void> | null = null;
   let linearAgain = false;
   const linearPass = (): Promise<void> => {
-    if (!linearProfile) return Promise.resolve();
+    if (!linearEnabled) return Promise.resolve();
     if (linearRunning) {
       linearAgain = true;
       return linearRunning;
@@ -210,7 +212,7 @@ export async function runDaemon(profiles: Profile[], opts: DaemonOptions = {}): 
       try {
         do {
           linearAgain = false;
-          const r = await processLinear(first.db, { api: linear, root: first.profile.root, allow: linearProfile.allow, teams: linearProfile.teams });
+          const r = await processLinear(first.db, { api: linear, root: first.profile.root, ...linearAccess(loadLinearStore()) });
           for (const d of r.done) log(`linear: ${d.action} ${d.session} → ${d.outcome}${d.thread ? ` (${d.thread})` : ""}`);
           const failure = r.failed ? (r.failed.down ? "T3 Code is not running" : r.failed.error) : null;
           if (failure !== linearFailure) log(failure ? `linear: handing over stopped: ${failure}` : "linear: handing over works again");
@@ -233,7 +235,7 @@ export async function runDaemon(profiles: Profile[], opts: DaemonOptions = {}): 
     })();
     return linearRunning;
   };
-  const relay = linearProfile && linearStore.relayUrl && linearStore.relayToken
+  const relay = linearEnabled && linearStore.relayUrl && linearStore.relayToken
     ? new Relay({
         url: linearStore.relayUrl,
         token: linearStore.relayToken,
@@ -245,9 +247,9 @@ export async function runDaemon(profiles: Profile[], opts: DaemonOptions = {}): 
         },
       })
     : null;
-  if (linearProfile && !relay) log("linear: linear.json names no relay (relayUrl, relayToken), so nothing comes from Linear");
+  if (linearEnabled && !relay) log("linear: linear.json names no relay (relayUrl, relayToken), so nothing comes from Linear");
   relay?.start();
-  const linearStatus = (): LinearStatus | null => linearProfile
+  const linearStatus = (): LinearStatus | null => linearEnabled
     ? { relay: relay?.view() ?? null, waiting: waitingEvents(first.db), failure: linearFailure }
     : null;
   // While a thread sidekick handed work to is running, the Mac does not idle-sleep (t3.ts KeepAwake).
@@ -285,6 +287,7 @@ export async function runDaemon(profiles: Profile[], opts: DaemonOptions = {}): 
     desk: deskStatus,
     update: () => update,
     linear: linearStatus,
+    linearAtStart: linearStore,
     doctor,
     onSettingsChanged: () => { setLang(uiLang()); applyRealtime(); wake?.(); },
     realtimeRetry: () => realtime.retryNow(),
@@ -353,11 +356,11 @@ export async function runDaemon(profiles: Profile[], opts: DaemonOptions = {}): 
     applyRealtime();
     doctor.tick();
     void linearPass();
-    const t3Work = (loadSettings().handler === "t3" && slackOn(first.profile)) || Boolean(linearProfile);
+    const t3Work = (loadSettings().handler === "t3" && slackOn(first.profile)) || linearEnabled;
     if (!t3Work) awake.set(false);
     else if (Date.now() - awakeCheckedAt >= 60_000) {
       awakeCheckedAt = Date.now();
-      sidekickThreadsRunning(first.db, [first.profile.root, ...Object.values(linearProfile?.teams ?? {})])
+      sidekickThreadsRunning(first.db, [first.profile.root, ...Object.values(linearAccess(loadLinearStore()).teams)])
         .then((on) => { if (awake.set(on)) log(on ? "awake: a thread sidekick handed work to is running; the Mac stays awake" : "awake: no thread of sidekick's is running; the Mac may sleep"); })
         .catch((e) => log(`awake: ${String(e).slice(0, 200)}`));
     }

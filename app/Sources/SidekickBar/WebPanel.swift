@@ -112,7 +112,7 @@ final class WebPanel: NSViewController, WKNavigationDelegate, WKScriptMessageHan
                 Terminal.continueSession(cwd: cwd, session: session, name: body["name"] as? String)
             }
         case "open":
-            if let s = body["url"] as? String, let url = URL(string: s), url.scheme == "https" {
+            if let s = body["url"] as? String, let url = URL(string: s), url.scheme == "https" || Self.isT3Thread(s) {
                 NSWorkspace.shared.open(url)
             }
         case "refreshBadge":
@@ -146,9 +146,72 @@ final class WebPanel: NSViewController, WKNavigationDelegate, WKScriptMessageHan
             open.message = L("选一个文件夹当 sidekick 的工作区", "Choose a folder for sidekick's workspace")
             NSApp.activate(ignoringOtherApps: true)
             replyHandler(open.runModal() == .OK ? open.url?.path : nil, nil)
+        case "linearCredential":
+            // Typed here and sent straight to the daemon: the value never reaches the page.
+            guard let key = body["key"] as? String, let field = LinearCredential(rawValue: key) else { return replyHandler(nil, "unknown key") }
+            guard let value = field.ask() else { return replyHandler(["saved": false], nil) }
+            Task { @MainActor in
+                do {
+                    try await client.post("/api/linear/credentials", body: ["key": key, "value": value])
+                    replyHandler(["saved": true], nil)
+                } catch DaemonError.http(_, let text) {
+                    let message = (try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])?["error"] as? String
+                    replyHandler(["saved": false, "error": message ?? text], nil)
+                } catch {
+                    replyHandler(["saved": false, "error": error.localizedDescription], nil)
+                }
+            }
         default:
             replyHandler(nil, "unknown request")
         }
+    }
+
+    /// A T3 Code thread's deep link (src/handoffs.ts t3Link), the only other scheme the page may open.
+    static func isT3Thread(_ s: String) -> Bool {
+        // Thread ids may carry a prefix with a colon (mcp:<uuid>), %-encoded in the link (handoffs.ts t3Link).
+        let segment = "(?:[A-Za-z0-9-]|%[0-9A-Fa-f]{2}){1,160}"
+        return s.range(of: "^t3code://threads/\(segment)/\(segment)$", options: .regularExpression) != nil
+    }
+}
+
+/// The Linear credentials the panel can change (src/linear.ts CREDENTIALS), each asked for in a native dialog.
+private enum LinearCredential: String {
+    case clientId, clientSecret, relayUrl, relayToken
+
+    private var secret: Bool { self == .clientSecret || self == .relayToken }
+
+    private var title: String {
+        switch self {
+        case .clientId: return L("Linear app 的 Client ID", "The Linear app's Client ID")
+        case .clientSecret: return L("Linear app 的 Client secret", "The Linear app's Client secret")
+        case .relayUrl: return L("中转（relay）地址", "Relay address")
+        case .relayToken: return L("中转（relay）密钥", "Relay token")
+        }
+    }
+
+    private var hint: String {
+        switch self {
+        case .clientId, .clientSecret: return L("在 Linear 的 设置 → API → Applications 里打开你的 app 复制。只存在这台 Mac 的 ~/.config/sidekick/linear.json。", "Copy it from your app under Linear Settings → API → Applications. Kept only on this Mac, in ~/.config/sidekick/linear.json.")
+        case .relayUrl: return L("Worker 的根地址，比如 https://sidekick-relay.<子域>.workers.dev。改了要重启 daemon。", "The Worker's root address, e.g. https://sidekick-relay.<subdomain>.workers.dev. Takes a daemon restart.")
+        case .relayToken: return L("部署中转时设的 RELAY_TOKEN。只存在这台 Mac，改了要重启 daemon。", "The RELAY_TOKEN set when the relay was deployed. Kept only on this Mac; takes a daemon restart.")
+        }
+    }
+
+    /// The value typed, trimmed; nil when cancelled or left empty.
+    func ask() -> String? {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = hint
+        alert.addButton(withTitle: L("保存", "Save"))
+        alert.addButton(withTitle: L("取消", "Cancel"))
+        let field: NSTextField = secret ? NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24)) : NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        field.placeholderString = secret ? L("粘贴到这里", "Paste it here") : ""
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        let value = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
     }
 }
 

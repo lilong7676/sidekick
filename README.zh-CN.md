@@ -11,13 +11,13 @@
 <p align="center"><a href="README.md">English</a> · <b>简体中文</b></p>
 
 <p align="center">
-  <img src="docs/images/tasks.png" width="400" alt="任务列表：一个正在处理、两条回复等你批准、一条要你自己看、一条已完成">
-  <img src="docs/images/approval.png" width="400" alt="回复审批卡：agent 的结论、草稿、理由，以及批准和拒绝">
+  <img src="docs/images/inbox.png" width="400" alt="收件箱：两条回复在卡片上直接等你批，各带 agent 的结论、草稿和理由">
+  <img src="docs/images/approval.png" width="400" alt="任务详情：agent 的判断、可以改了再批的回复草稿、理由，以及在 Claude 里继续">
 </p>
 
 私信你、@ 你的 Slack 消息，sidekick 都会交给跑在 [Claude Code](https://code.claude.com) 上的 agent：先判断要不要回，要回就查证据（能读你的代码）、起草回复。你在面板里批准，或者在 Slack 里自己改了发出都行。
 
-> 界面语言跟随系统，中文或英文，可以在「设置」最上面切换。agent 写给你看的结论、理由、摘要目前是中文；它在 Slack 里的回复跟着对话的语言走。
+> 界面语言跟随系统，中文或英文，可以在「设置 → 语言」切换。agent 写给你看的结论、理由、摘要目前是中文；它在 Slack 里的回复跟着对话的语言走。
 
 ## 它怎么处理一条 Slack 消息
 
@@ -74,19 +74,22 @@
 
 一个 thread 你已经不想再管：打开它的任务，点「忽略这个 thread」。之后那里的新消息照样记在任务下，但不再处理，直到你「恢复处理」。
 
-Slack 默认每 5 分钟轮询一次。在「设置 → Slack」打开实时模式后，新消息几秒内就处理；实时用的是 Slack 网页版内部的 websocket，不稳定时会自动回退到轮询。
+Slack 默认每 5 分钟轮询一次。在「连接 → Slack」打开实时模式后，新消息几秒内就处理；实时用的是 Slack 网页版内部的 websocket，不稳定时会自动回退到轮询。
 
-### 设置
+### 连接和设置
 
-<img src="docs/images/settings.png" width="400" alt="设置页：回复方式（托管模式、署名行、定时全托管），Slack 连接、登录和实时模式">
+<p align="center">
+  <img src="docs/images/connections.png" width="400" alt="连接页：Slack 的实时模式、登录和谁来处理；Linear 和它的中转">
+  <img src="docs/images/settings.png" width="400" alt="设置页：回复方式、处理哪些消息、通知、模型、在 Claude 里继续、工作区、语言、诊断">
+</p>
+
+「连接」里每个来源一张卡：Slack（登录、实时模式、轮询、谁来处理）、Linear（谁能派活、各团队的 issue 在哪个项目里做、中转和凭证）、T3 Code。
 
 「设置」里可以改这些：
 
 - 语言：跟随系统、中文或 English。
-- 定时全托管：比如工作日 12:00–13:30。
-- 回复带署名行：可以关掉。
-- 同一对话的新消息并多久：默认 thread 不限时、私信 2 小时。
-- 处理哪些消息：哪些人、哪些频道不处理，以及上班时间。
+- 回复方式：定时全托管（比如工作日 12:00–13:30）、回复带不带署名行。
+- 处理哪些消息：哪些人、哪些频道不处理，上班时间，以及同一对话的新消息并多久（默认 thread 不限时、私信 2 小时）。
 - 通知：macOS 通知，以及给你自己发的 Slack 私信提醒（手机上也能看到）。
 - 「在 Claude 里继续」在哪打开：Claude 桌面 app，或者终端。
 

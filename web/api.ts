@@ -63,6 +63,21 @@ export async function appChecks(): Promise<Check[]> {
   }
 }
 
+/**
+ * Ask for a Linear credential in a native dialog; the menu bar app sends it to the daemon itself, so the
+ * value never reaches this page. null: not in the app.
+ */
+export async function linearCredential(key: Credential): Promise<{ saved: boolean; error?: string } | null> {
+  const h = window.webkit?.messageHandlers?.sidekickAsk;
+  if (!h) return null;
+  try {
+    const r = (await h.postMessage({ type: "linearCredential", key })) as { saved?: boolean; error?: string } | null;
+    return { saved: Boolean(r?.saved), error: r?.error };
+  } catch (e) {
+    return { saved: false, error: String(e) };
+  }
+}
+
 /** Native folder picker (the page cannot learn a folder's path itself). null: cancelled or not in the app. */
 export async function pickFolder(): Promise<string | null> {
   const h = window.webkit?.messageHandlers?.sidekickAsk;
@@ -191,6 +206,8 @@ export interface State {
   /** The Slack inbox session of the Claude desktop app (handler desktop only; src/desk.ts DeskStatus). */
   desk?: { inbox: "held" | "gone"; waiting: number } | null;
   doctor?: { at: number; fail: number; warn: number } | null;
+  /** Linear (src/linear.ts LinearStatus); null when Linear is off. */
+  linear?: LinearStatus | null;
   /** Present while the daemon has no workspace yet. */
   setup?: { reason: string; suggestedRoot: string };
 }
@@ -232,6 +249,38 @@ export async function copyText(text: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+export interface LinearStatus {
+  relay: { state: "connecting" | "connected" | "down"; since: number; lastEventAt: number | null; error: string | null } | null;
+  waiting: number;
+  failure: string | null;
+}
+
+export type Credential = "clientId" | "clientSecret" | "relayUrl" | "relayToken";
+
+/** GET /api/linear (src/server.ts): linear.json without its secrets. */
+export interface LinearSettings {
+  on: boolean;
+  saved: Record<Credential, boolean>;
+  clientIdTail: string | null;
+  relayUrl: string | null;
+  tokenExpiresAt: number | null;
+  allow: string[];
+  allowNames: Record<string, string>;
+  teams: Record<string, string>;
+  restartNeeded: boolean;
+  status: LinearStatus | null;
+}
+
+/** GET /api/handoffs (src/handoffs.ts): what went to threads in T3 Code. */
+export type HandoffState = "triage" | "running" | "waiting" | "idle" | "done" | "skipped" | "unknown";
+export interface Handoff {
+  key: string; source: "slack" | "linear"; thread: string | null; state: HandoffState;
+  who: string | null; where: string | null; text: string | null; messages: number; at: number;
+  link: string | null; sourceLink: string | null; reason: string | null;
+  /** Replies its thread sent through sidekick: task ids, shown on the card instead of cards of their own. */
+  replies: Array<{ task: string; at: number }>;
 }
 
 /** Signing in to Slack from the panel (src/slacklogin.ts). */

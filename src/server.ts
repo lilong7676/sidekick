@@ -16,7 +16,9 @@ import type { DeskStatus } from "./desk.ts";
 import type { AutoDoctor, DoctorReport } from "./doctor.ts";
 import { MAX_PERSONA_CHARS, PERSONA_TEMPLATE, PersonaConflict, readPersona, refinePrompt, writePersona } from "./persona.ts";
 import type { SlackStatus } from "./realtime.ts";
-import type { LinearStatus } from "./linear.ts";
+import { CREDENTIALS, isCredential, LINEAR_FILE, linearAccess, linearApi, type LinearApi, linearOn, type LinearStatus, type LinearStore, linearView, loadLinearStore, setCredential, setLinearAccess } from "./linear.ts";
+import { handoffs, handoffThreads, threadStates, type ThreadState } from "./handoffs.ts";
+import { t3Exec, type T3Exec } from "./t3.ts";
 import { trialSamples, type Trials } from "./trial.ts";
 import { addManualTask, cancel, clearFinished, continueInClaude, deleteTask, mute, processNow, unmute, slackPeople, fingerprint, handback, listTasks, parseLogLine, pendingApprovals, readRunLog, recentlyDeletedDrafts, stateSummary, takeover, taskDetail, type TaskFilter } from "./queries.ts";
 import { EFFORTS, loadSettings, MODELS, pickupEmoji, readEngineConfig, updateSettings } from "./settings.ts";
@@ -76,6 +78,12 @@ export interface ServerDeps {
   update?: () => UpdateInfo | null;
   /** The relay connection for Linear (relay.ts), or null when Linear is off. */
   linear?: () => LinearStatus | null;
+  /** linear.json as the daemon read it at start: a change to Linear being on, or to the relay, takes a restart. */
+  linearAtStart?: LinearStore;
+  /** Overrides for tests. */
+  linearApi?: LinearApi;
+  linearFile?: string;
+  t3?: T3Exec;
   doctor?: Pick<AutoDoctor, "report" | "runNow">;
   /** settings.json changed: apply what can be applied without a restart (realtime, poll interval). */
   onSettingsChanged?: () => void;
@@ -242,11 +250,49 @@ function launch(opts: LaunchOptions, build: (authed: Authed) => Record<string, u
   return { port: server.port!, token, stop: () => server.stop(true) };
 }
 
+/** Linear people by id for the allow list, kept for the daemon's life (a name rarely changes). */
+const linearNames = new Map<string, string>();
+
+async function namesFor(api: LinearApi, ids: string[]): Promise<void> {
+  const missing = ids.filter((id) => /^[0-9a-f-]{36}$/i.test(id) && !linearNames.has(id));
+  if (!missing.length) return;
+  try {
+    const people = await Promise.race([api.users(missing), new Promise<never>((_, no) => setTimeout(() => no(new Error("timeout")), 5000))]);
+    for (const p of people) linearNames.set(p.id, p.name);
+  } catch (e) {
+    log(`api: Linear names: ${String((e as Error).message ?? e).slice(0, 200)}`);
+  }
+}
+
 /** Restart through launchd (KeepAlive brings the daemon back), the same path as a normal stop. */
 const restartSoon = () => setTimeout(() => process.kill(process.pid, "SIGTERM"), 300);
 
 export function startServer(deps: ServerDeps): Served {
   const { profile, db } = deps;
+  const linearFile = deps.linearFile ?? LINEAR_FILE;
+  const atStart = deps.linearAtStart ?? loadLinearStore(linearFile);
+  const linearState = async () => {
+    const store = loadLinearStore(linearFile);
+    const view = linearView(store);
+    if (store.clientId && store.clientSecret) await namesFor(deps.linearApi ?? linearApi({ file: linearFile }), view.allow);
+    return {
+      ...view,
+      allowNames: Object.fromEntries(view.allow.filter((a) => linearNames.has(a)).map((a) => [a, linearNames.get(a)!])),
+      restartNeeded: linearOn(store) !== linearOn(atStart) || store.relayUrl !== atStart.relayUrl || store.relayToken !== atStart.relayToken,
+      status: deps.linear?.() ?? null,
+    };
+  };
+  // T3's thread list costs a `t3` run per project: kept a few seconds, the panel asks on every change.
+  let statesAt = 0;
+  let statesCache: Map<string, ThreadState> | null = null;
+  const states = async () => {
+    if (!handoffThreads(db).length) return null;
+    if (Date.now() - statesAt > 8_000) {
+      statesCache = await threadStates(deps.t3 ?? t3Exec, [profile.root, ...Object.values(linearAccess(loadLinearStore(linearFile)).teams)]);
+      statesAt = Date.now();
+    }
+    return statesCache;
+  };
   const live = () => ({ slack: deps.slack?.() ?? null, desk: deps.desk?.() ?? null, linear: deps.linear?.() ?? null, doctor: doctorSummary(deps.doctor?.report()), update: deps.update?.() ?? null, installCommand: INSTALL_COMMAND });
   return launch(deps, (authed) => ({
     "/": index,
@@ -288,6 +334,30 @@ export function startServer(deps: ServerDeps): Served {
       POST: authed(async (req) => json(await continueInClaude(profile, db, idParam(req.params.id), loadSettings(deps.settingsFile).continueIn))),
     },
     "/api/finished-tasks": { DELETE: authed(async () => json({ deleted: await clearFinished(db) })) },
+    "/api/handoffs": {
+      GET: authed(async () => {
+        const st = await states();
+        return json({ items: handoffs(db, st), t3: st ? "ok" : handoffThreads(db).length ? "down" : "idle" });
+      }),
+    },
+    "/api/linear": {
+      GET: authed(async () => json(await linearState())),
+      PUT: authed(async (req) => {
+        const b = await body(req);
+        setLinearAccess({ allow: b.allow, teams: b.teams }, linearFile);
+        return json(await linearState());
+      }),
+    },
+    // The menu bar app asks for a credential in a native dialog and sends it here, so it never passes
+    // through the page. Nothing here sends a credential back.
+    "/api/linear/credentials": {
+      POST: authed(async (req) => {
+        const b = await body(req, 4000);
+        if (!isCredential(b.key)) throw new HttpError(400, t(`key 只能是 ${CREDENTIALS.join(" / ")}`, `key must be one of ${CREDENTIALS.join(" / ")}`));
+        setCredential(b.key, str(b.value, "value", 1000, true)!, linearFile);
+        return json(await linearState());
+      }),
+    },
     "/api/settings": {
       GET: authed(() => json(settingsView(profile, deps.settingsFile))),
       PUT: authed(async (req) => {

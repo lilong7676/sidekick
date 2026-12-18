@@ -137,7 +137,7 @@ new → queued → running ─┬→ done / closed
   - 10 分钟内，已经连上的连接断了 3 次。重连失败不算断线：网络抖一下时 listen 会在 1、2、4 秒后重试，这几次不计入。
   - 3 分钟一直没连上（刚启动时，或断线后）。
   - 登录失效（listen 退出码 2）或 `force_reload`（Slack 不再认 listen 带的网页版版本号）。这两种重连也没用，立刻回退。
-- 面板顶部显示「实时 / 连接中 / 已回退轮询 / 轮询」；设置页「Slack 连接」有实时状态、回退原因、下次重试时间、上次采集结果和下次采集时间，回退时可以点「现在重试实时」。
+- 面板顶部显示「实时 / 连接中 / 已回退轮询 / 轮询」；「连接」tab 的 Slack 卡有实时状态、回退原因、下次重试时间、上次采集结果和下次采集时间，回退时可以点「现在重试实时」。
 - **所有 slackcli 调用都是异步进程**（2026-11-13）。一次 Slack 调用可能要几秒，Slack 慢时要等到 90 秒超时，同步调用会卡住整个 daemon。异步后实测，采集期间面板接口最慢 31 毫秒；实时监听从启动到连上 1 秒。
 - **安全评审已通过**（2026-11-16，使用者告知，会话 299d615c）：继续用浏览器登录态和网页版内部接口（搜索、草稿、实时 socket）。Slack 访问都收在 `slack.ts` 和 `listener.ts` 两个文件里，哪天要换成官方 Slack App（用户授权 xoxp + Socket Mode + Web API），只动这两处。
 
@@ -181,12 +181,12 @@ emoji 选一个工作区里很少有人用的，最好是自定义的。Slack �
 
 **派活：daemon**（`src/relay.ts` 收事件，`src/linear.ts` 调 Linear）。
 
-- **凭证**：Linear 的 token、app 的 client secret、relay 地址和 token 放 `~/.config/sidekick/linear.json`（0600），不进工作区。
+- **凭证**：Linear 的 token、app 的 client secret、relay 地址和 token 放 `~/.config/sidekick/linear.json`（0600），不进工作区。面板「连接 → Linear」能换：点「更换」由菜单栏 app 弹原生输入框，值从 app 直接交给 daemon，不经网页，接口也从不返回凭证（2026-12-18，使用者拍板，会话 9ff09a5b）。改了 relay 地址或 token 要重启 daemon，页面会提示并给重启按钮。
 - **账本**：事件先写进 `linear_events`（按 session id 加 activity id 去重）再 ack，处理结果、重试次数、交给了哪个会话都记在这一行。T3 没开时一直等，打开后补派；别的失败（Linear 连不上、`t3` 报错）累计 20 次且超过 1 小时，发一条 `error` activity 结束。同一个 session 的事件按顺序处理，前一个没处理完，后一个等着。
 - **先应答再派**：收到 `created` 立刻处理，不等 15 秒一轮的 tick。先回 Linear 读这个 session：发起人不在允许名单里，发一条 `response` 婉拒（这是谁的个人助手、不接别人派的任务），结束；在名单里，先发一条 `thought`「收到，开始处理」，再交给 T3。
 - **webhook 只是门铃**：交给会话的内容全部回 Linear 读：issue 的标题、描述、标签、评论。指令只认来源评论，或 session 的第一条 prompt activity。醒来时读到的是当前状态：session 已经停了、派活已经撤了，就不派。
-- **允许名单**：profile 的 `linear.allow`（Linear 用户 id 或邮箱），默认只有使用者本人，setup 时填。
-- **一个 session 一个 T3 会话，不经分诊**：派活是使用者明确交的，不用判断。对话键 `linear:<session id>`，记在 `t3_threads`。在哪个项目开看 profile 的 `linear.teams`（team key → T3 项目目录），没写的用 profile 根目录，和 Slack 同一个项目。
+- **允许名单**：Linear 用户 id 或邮箱，存在 `linear.json` 的 `allow`，面板「连接 → Linear」或 `sidekick linear allow` 改，改完下一个事件就用新名单。原来写在 profile 的 `linear.allow`，2026-12-18 挪出来：名单是使用者自己的事，不该跟工作区走，也要能在面板里改（会话 9ff09a5b）。名单空着时诊断告警。
+- **一个 session 一个 T3 会话，不经分诊**：派活是使用者明确交的，不用判断。对话键 `linear:<session id>`，记在 `t3_threads`。在哪个项目开看 `linear.json` 的 `teams`（team key → T3 项目目录，面板和 `sidekick linear team` 都能改），没写的用 profile 根目录，和 Slack 同一个项目。
 - **开工同步状态**：派活（delegate）的 issue 不在 started / completed / canceled 时，转到 team 的第一个 started 状态，这是 Linear 给 agent 的最佳实践。delegate 由 Linear 在派活时自动设好（adr/0005 实测 3）。评论里 @ 发起的不动 issue：别人的 issue 上问一句，不该被挪进进行中。
 - **追问**（`prompted`）：回 Linear 读那条 activity 的正文，发进同一个 T3 会话，会话忙着时排成下一轮。会话已归档就新开一个，带上前情。
 - **停止**（`prompted` 且 `signal = stop`）：`t3` 命令行打断不了正在跑的一轮，所以发一条停止说明进会话（下一轮生效），再发一条 `response`「已停止」。这个限制写进用法。
@@ -241,7 +241,7 @@ emoji 选一个工作区里很少有人用的，最好是自定义的。Slack �
 
 **等待与唤醒。** agent 在需要等的地方调用 `sidekick.wait_for`，参数是 `{key, condition, timeout, note}`，比如等 PR 合并、等部署完成、等对方回复，然后结束这一轮，进程退出，只把唤醒条件存进账本。daemon 收到匹配的事件后，先用固定命令确认条件真的满足（比如 `gh pr view --json state` 确认已合并），再执行 `claude -p --resume <session_id>`，带上事件摘要接着跑。这一步不经过模型，不满足就继续等，不花钱（借鉴 nanoclaw 的唤醒前脚本）。超时就唤醒 agent，或者通知我，由路由配置决定。
 
-**交给 Claude 桌面 app（`handler: desktop`）**（2026-11-26，使用者提出，会话 5da78574；`desk.ts`）。使用者主要在 Claude 桌面 app 里干活，很少在面板里批卡，所以 Slack 可以整个交给桌面 app：sidekick 只采集，桌面 app 里的会话处理。设置 → 谁来处理 Slack 切换，默认仍是 sidekick。
+**交给 Claude 桌面 app（`handler: desktop`）**（2026-11-26，使用者提出，会话 5da78574；`desk.ts`）。使用者主要在 Claude 桌面 app 里干活，很少在面板里批卡，所以 Slack 可以整个交给桌面 app：sidekick 只采集，桌面 app 里的会话处理。连接 → Slack →「谁来处理」切换，默认仍是 sidekick。
 
 - **桌面 app 只能自己来取。** `claude --desktop` 不接受 prompt，开新会话、往已有会话里发消息都不行（CLI 2.1.330 实测：`--desktop doesn't take a prompt yet`）。所以由会话在后台跑 `sidekick wait`，有事就返回，会话被唤醒。
 - **两种等法。**
@@ -396,6 +396,12 @@ claude -p "<prompt>"
 
 ## 8. app
 
+- **面板怎么组织**（2026-12-18 重做，使用者拍板「靛紫，按你的建议做」，会话 9ff09a5b）。原来的面板功能一路加上去，设置页越来越长，Linear 也找不到地方放。现在底部四个 tab：
+  - **收件箱**：派活输入框，任务按「要你处理 / 进行中 / 已结束 / 全部」分组，审批卡直接在卡片里批。交给 T3 Code 的对话（Slack 的 handler: t3、Linear 派活）也在这里，只读：显示在 T3 里的状态、会话替我回过几次，点开 T3 会话或原消息（`handoffs.ts`）。会话替我发的回复记录并进这张卡，不再各占一张。
+  - **连接**：Slack（登录、实时、轮询、谁来处理）、Linear（见 §4「Linear」）、T3 Code，每个一张卡，先说连没连上。
+  - **分身**：编辑和试跑，见下面。
+  - **设置**：回复方式（托管模式、定时、署名、表情）、处理哪些消息、通知、模型、在 Claude 里继续、工作区、语言、诊断、关于。
+  - 顶栏常驻 Slack / Linear 的连接灯和托管模式；全托管时顶栏下面一条「改回半托管」。配色是靛紫（浅色、深色各一套，跟系统走）。Slack 原文里的 `<@U…>`、`<url|文字>` 在面板里还原成人名和链接文字。
 - **菜单栏**：图标上的角标是待审批数。下拉里是待审批、运行中、等待中、最近完成，外加一个派活输入框（一句话或一个链接）。
 - **窗口**：
   - 任务列表：可按状态、来源筛选。
@@ -408,7 +414,7 @@ claude -p "<prompt>"
   - 发之前在代码里校验目标就是我自己的 DM（channel id 由 `auth whoami` 推出），不是就拒发。
   - 只发待审批、中断级事件、任务失败这三类。一条一行：谁、什么事、任务链接。同一个任务 10 分钟内只发一次。
   - 我在电脑前时不发：app 处于前台，或者最近几分钟有操作，就只弹系统通知。
-- **设置**（2026-11-13，面板右上角「设置」，存在 `~/.config/sidekick/settings.json`，不改工作区里的 profile.yaml）：
+- **设置**（2026-11-13，面板的「设置」tab，存在 `~/.config/sidekick/settings.json`，不改工作区里的 profile.yaml）：
   - 托管模式：半托管（默认）回复都要我批；全托管下 agent 提交回复时直接批准，跑完就发出，每条私信我一份，顶部一直挂「全托管中」。切换前已在等的回复仍然等我。agent 的 prompt 里会写明全托管，门槛更高，拿不准就交给我。
   - **定时全托管**（2026-11-17，使用者提出，会话 299d615c；`settings.ts` 的 `effectiveMode`）：比如午休 12:00–13:30 自动全托管，其他时间半托管。可以设多个时段，默认只在工作日，可选周末。手动选了全托管就一直是全托管，时段不起作用。按时间表切换时，按通知设置发 macOS 通知和 Slack 私信；手动切换不提醒。顶部显示「全托管中（到 13:30）」。
   - **回复带署名行**（2026-11-17，使用者确认，会话 299d615c；`approvals.ts` 的 `replyBlocks`）：sidekick 发出的回复上面加一个 Block Kit 的 context 块（灰色小字），英文固定写法：我批准的「:speaking_head_in_silhouette: Drafted by sidekick · approved by me」，全托管自动发出的「… Auto-reply by sidekick · not yet reviewed by me」，让对方知道是助手起草的、我看没看过。消息的 `text` 只放正文，推送预览就是正文。草稿只能是纯文本，所以签名时不再发草稿，而是删掉草稿、带 blocks 直接发；我在 Slack 里自己发草稿的不带署名。正文超过 3000 字按换行拆成几个 section。设置里可以关。参考的是同事助手的做法（普通消息 + context 块，Slack 没有专门的「助手确认」功能）。
@@ -416,21 +422,21 @@ claude -p "<prompt>"
   - 模型和 effort：派活和 Slack 任务共用一组，留空跟 profile 走，下一个任务生效。
   - 工作区目录：写进 `~/.config/sidekick/config.yaml`，目录下必须有 `sidekick/profile.yaml`，重启 daemon 生效。
   - 重启 daemon：设置页里一个按钮（daemon 自己退出，launchd 拉起），菜单栏右键也有一项（`launchctl kickstart`，daemon 卡住时也能用）。
-  - Slack 连接（2026-11-16）：实时模式开关、轮询间隔，见 §4。
-- **分身**（2026-11-16，`src/persona.ts`，面板顶部「✎ 分身」）：分身是使用者自己写的 Markdown，写他是谁、负责什么、怎么说话、哪些事不能替他答应。
+  - Slack 连接（2026-11-16）：实时模式开关、轮询间隔，见 §4。2026-12-18 起在「连接」tab 的 Slack 卡里。
+- **分身**（2026-11-16，`src/persona.ts`，面板的「分身」tab）：分身是使用者自己写的 Markdown，写他是谁、负责什么、怎么说话、哪些事不能替他答应。
   - 存放：在工作区里，路径列在 profile 的 `persona` 里，默认 `sidekick/me.md`。工作区里已经有成型的分身资料（决策模型、角色说明）的，直接把那几个文件列进去，面板里就能改。
   - 生效：每次运行都把分身放进 agent 的系统提示（`--append-system-prompt`），不靠 skill 让它去读，所以跳不过去。保存后，下一个任务就用上。只有模板、没写内容的不放进去。
   - 编辑：面板里是带模板的 Markdown 编辑器，⌘S 保存。只能写 profile 列出的文件。文件在别处改过（编辑器、git），保存会被拒绝，让你先重新加载，不会覆盖别人的修改。模板在 `templates/me.md`，不含任何公司信息。
   - **交给自己的 agent 写**（2026-11-16，使用者提出，会话 299d615c；`persona.ts` 的 `refinePrompt`）：没人会手写分身，所以分身页有「复制 prompt」。复制出来的 prompt 写明分身文件的绝对路径和现状、每一节写什么、怎么做（先读、能查的先查、一次只问一个问题、改完给使用者看过再保存），并附上账本里最近 20 条使用者改过或拒绝过的回复（在 Slack 里改了再发、在 sidekick 里改了再批、拒绝及意见、在 Slack 里删了草稿）当依据。贴给本机的 Claude Code 或别的 agent 即可。复制先用同步的 `execCommand`，再退到异步剪贴板接口：内置浏览器面板实测拒绝异步写入，但同步复制能进系统剪贴板。
   - 试跑（`src/trial.ts`）：挑一条账本里的历史消息，按已保存的分身完整走一遍。上下文只截到这条消息为止，结果显示会不会回、理由和草稿。试跑不建任务，也不挂 sidekick 的 MCP 工具，所以建不了草稿、发不出消息。一次只能跑一个，花费和处理一条真消息差不多（实测 $0.8，71 秒）。
   - 诊断里有一项「分身」：没写时提醒去写。
-- **诊断**（2026-11-16，`src/doctor.ts`，为推广准备）：`sidekick doctor`、daemon 自动诊断和设置页「运行诊断」用的是同一套检查。每一项不通过都给出修法，能用命令修的附上命令，面板里可以一键复制。
+- **诊断**（2026-11-16，`src/doctor.ts`，为推广准备）：`sidekick doctor`、daemon 自动诊断和「设置 → 诊断」用的是同一套检查。每一项不通过都给出修法，能用命令修的附上命令，面板里可以一键复制。
   - daemon 侧检查：工作区配置、常驻服务（launchd）、Claude Code（版本、是否登录）、锁定的 slackcli（含不含 listen）、Slack 登录（auth.test）、最近一次采集、实时连接、账本。
   - app 侧检查（只有菜单栏 app 能看到，经 `sidekickAsk` 桥接回传）：app 是否装在「应用程序」里、通知权限、开机自动启动。
   - 什么时候自动跑：daemon 启动 1 分钟后，之后每 6 小时；采集失败后提前跑，但至少隔 30 分钟。新出现的失败项弹一次本机通知，同一项一直坏着不重复通知。顶部有异常时显示「诊断：N 项异常」，点它直接跳到诊断。
 - **终止和删除**：运行中的任务点「终止」立刻结束进程；「删除记录」删掉任务、运行、日志文件、审批卡和 Slack 里的草稿，「已结束」页可以一键清空。原始消息的去重记录保留，免得同一条消息被再收一次。
 - 以上在真机上都点过（2026-11-13）：设置、终止、删除在浏览器里实测；⌘V 粘贴、独立窗口、右键重启 daemon 由我在菜单栏 app 里确认。
-- **独立窗口**：面板顶部「⧉ 窗口」或右键「打开窗口」。窗口打开时 app 变成普通 app（Dock 图标、⌘Tab），关掉变回只在菜单栏。补了隐藏的「编辑」主菜单，⌘V / ⌘C / ⌘A 在面板和窗口里都能用。
+- **独立窗口**：面板顶栏的窗口按钮或右键「打开窗口」。窗口打开时 app 变成普通 app（Dock 图标、⌘Tab），关掉变回只在菜单栏。补了隐藏的「编辑」主菜单，⌘V / ⌘C / ⌘A 在面板和窗口里都能用。
 - **和 daemon 通信**：daemon 在 127.0.0.1 随机端口起 HTTP 服务，token 写进权限 0600 的本地文件，实时更新走 SSE。
 
 ## 9. 安全
@@ -552,7 +558,7 @@ claude -p "<prompt>"
 - **5.0 验证**（脚本级，不进 daemon；2026-12-18 已实测，结论见 adr/0005 末尾）：relay 部署到使用者的 Cloudflare；使用者建 Linear app；`scripts/linear-probe.ts` 换 token、连 relay，收到事件立刻发一条 `thought`。要实测 adr/0005 末尾的六项：client credentials 够不够、最小 scope、载荷字段、`Linear-Delivery` 重试时变不变、超过 10 秒和 30 分钟后能不能恢复、被 @ 时的通知类型。过关：六项都有结论，写进 adr/0005。
 - **5.1 派活**（2026-12-18 实现并实测：派活、追问、停止在真 Linear 和 T3 上跑通；睡眠中派活、别人派活被婉拒两项使用者决定先不实测，单测覆盖）：daemon 接 relay、交给 T3、`sidekick linear show / say / guide`、允许名单、状态同步、追问和停止、干活时防睡眠、诊断。过关：在手机上派一个 issue 时电脑在睡，醒来后处理完，结果和 PR 链接回到 Linear；追问回到同一个会话；别人派的被婉拒；之后真实用一周。
 - **5.2 @我**：读通知收件箱、分诊、回评论走托管模式。过关：同事 @ 使用者的评论一分钟内进 sidekick，回复按托管模式发出。
-- **5.3 推广**：`sidekick linear relay deploy`、面板里的 Linear 设置和诊断、README。
+- **5.3 推广**：`sidekick linear relay deploy`、面板里的 Linear 设置和诊断、README。面板部分 2026-12-18 随面板重做完成：「连接 → Linear」看中转、token、待处理数，改允许名单和 team 目录，原生弹窗换凭证，列出 Linear 的诊断项；没配的显示设置步骤和一段可以复制给 agent 的请求。剩 `relay deploy` 和 README。
 
 ## 12. 待你拍板
 

@@ -40,7 +40,9 @@ src/
   intake.ts         Slack 消息 → 任务（同一对话合并）；跳过规则、收尾话、下班时间只收不处理
   desk.ts           交给 Claude 桌面 app：sidekick wait 的认领、心跳、交付（handler: desktop 时的 inbox，以及会话认领的 thread）
   t3.ts             交给 T3 Code：每轮用 t3 thread start / send 把对话派给 T3 的会话（handler: t3），记下对话去了哪个会话；sidekick 派的会话在跑时防睡眠
-  linear.ts         Linear 派活：app token、读 session、发 activity，事件进账本 linear_events 后交给 T3 会话（一个 session 一个会话，不经分诊）
+  handoffs.ts       收件箱里交给 T3 Code 的对话（Slack 的 handler: t3、Linear 派活）：在 T3 里的状态、打开会话的链接、会话替我发过的回复
+  linear.ts         Linear 派活：app token、读 session、发 activity，事件进账本 linear_events 后交给 T3 会话（一个 session 一个会话，不经分诊）；
+                    凭证、允许名单、team 目录都在 ~/.config/sidekick/linear.json，面板「连接 → Linear」能改名单和目录，凭证走原生弹窗
   relay.ts          连 relay 的 WebSocket：收事件、记进账本后 ack、心跳和睡醒重连
   proposals.ts      会话经 sidekick reply 交的回复：记下草稿和类型，一天后和我实际发的那条比对出结局，供按类型放权
   handle.ts         处理一个任务：prompt、启动参数、跑完后的状态
@@ -54,7 +56,13 @@ src/
   slacklogin.ts     面板里登录 Slack：daemon 跑 slackcli auth login-auto
   update.ts         查 GitHub Releases 有没有新版本
   db.ts config.ts notify.ts util.ts
-web/                管理界面（Preact，Bun 打包，由 daemon 提供）
+web/                管理界面（Preact，Bun 打包，由 daemon 提供）。四个 tab：收件箱、连接、分身、设置
+  main.tsx          外壳：顶栏（连接状态、托管模式）、tab、SSE、#task= 深链
+  inbox.tsx         收件箱：派活输入框、任务卡、交出去的对话卡、上手引导
+  detail.tsx        任务详情和审批卡
+  connections.tsx   连接：Slack、Linear（名单、team 目录、凭证）、T3 Code
+  settings.tsx      设置首页和各子页；persona.tsx 分身编辑和试跑；doctor.tsx 诊断；setup.tsx 首次设置和 token
+  slack.tsx ui.tsx api.ts   Slack 登录与状态、共用组件（图标、格式化、Slack 文本还原成人名）、API 类型
 templates/          profile.yaml、slack.md（处理 Slack 的通用流程）、me.md（分身）；首次设置时拷进工作区，不写任何公司信息
                     desk.md、t3.md：Claude 桌面 app / T3 Code 的会话怎么接 Slack，sidekick desk-guide 按宿主打印
                     linear.md：Linear 派活开的 T3 会话怎么处理，sidekick linear guide 打印

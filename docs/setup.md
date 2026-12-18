@@ -35,8 +35,8 @@ Everything stays on the Mac except the optional Linear relay, which runs in the 
 | `~/.config/sidekick/config.yaml` | which folder is the workspace |
 | `~/.config/sidekick/settings.json` | what the panel's Settings change (mode, handler, polling, skip rules, …) |
 | `~/.config/sidekick/runtime.json` | the running daemon's local port and API token (0600) |
-| `~/.config/sidekick/linear.json` | Linear credentials and the relay's address (0600) |
-| `<workspace>/sidekick/profile.yaml` | the workspace profile: model, permission rules, persona files, Linear |
+| `~/.config/sidekick/linear.json` | Linear: credentials, the relay's address, who may hand work over, team folders (0600) |
+| `<workspace>/sidekick/profile.yaml` | the workspace profile: model, permission rules, persona files |
 | `<workspace>/sidekick/me.md` | the persona: who the person is, what they own, how they talk, what never to promise |
 | `<workspace>/.state/sidekick/` | the ledger (`sidekick.db`) and daily logs (`logs/`) |
 | `~/Library/Logs/sidekick/` | the app's log, and the daemon's before a workspace is set |
@@ -72,18 +72,18 @@ Signing in opens a separate Chrome window (not the person's everyday profile, wh
 /Applications/Sidekick.app/Contents/Resources/slackcli/slackcli auth login-auto
 ```
 
-Or the "Sign in to Slack" button in the panel (Settings → Slack). Then:
+Or the "Sign in to Slack" button in the panel (Connections → Slack). Then:
 
-- **Realtime** (optional): Settings → Slack → realtime, or `"realtime": true` in `settings.json`. New messages are handled within seconds instead of every 5 minutes.
+- **Realtime** (optional): Connections → Slack → Realtime mode, or `"realtime": true` in `settings.json`. New messages are handled within seconds instead of every 5 minutes.
 - **Skip rules and working hours**: Settings → Which messages, or `skipUsers` / `skipChannels` (Slack ids) and `workHours` in `settings.json`. Each message that is worked on costs a Claude Code session on the person's own plan, so skip busy bots and channels early.
 
 ## 4. Persona
 
-`<workspace>/sidekick/me.md` is put into every run's system prompt. Write it with the person, never from guesses: interview them (their role, what they own, who they work with, how they write, what must never be promised for them), show them the draft, and save it only once they agree. The panel's Persona page has a ready prompt for this interview. More persona files can be listed under `persona:` in the profile.
+`<workspace>/sidekick/me.md` is put into every run's system prompt. Write it with the person, never from guesses: interview them (their role, what they own, who they work with, how they write, what must never be promised for them), show them the draft, and save it only once they agree. The panel's Persona tab has a ready prompt for this interview. More persona files can be listed under `persona:` in the profile.
 
 ## 5. Who handles Slack
 
-Leave `handler` at `sidekick` unless the person asks otherwise. To change it: Settings → Who handles Slack, or `"handler": "desktop"` / `"t3"` in `settings.json` (the daemon reads it on its next tick).
+Leave `handler` at `sidekick` unless the person asks otherwise. To change it: Connections → Slack → Handled by, or `"handler": "desktop"` / `"t3"` in `settings.json` (the daemon reads it on its next tick).
 
 - **desktop**: the person opens a Claude desktop app session in the workspace and says 「开 Slack inbox」 (or "start the Slack inbox"); the skill `slack-desk` takes it from there.
 - **t3**: install [T3 Code](https://t3.codes), open it once (it installs `~/.t3/bin/t3`), and add the workspace as a project: `~/.t3/bin/t3 project add <workspace>`. T3 Code must be running for messages to go out; they wait until it is.
@@ -165,21 +165,21 @@ sidekick linear whoami --org-id | (cd sidekick/relay && bunx wrangler secret put
 
 The token lasts 30 days; sidekick gets a new one a week before it runs out.
 
-Then turn Linear on in `<workspace>/sidekick/profile.yaml`:
+Then say who may hand work over (Linear emails or user ids; anyone else is turned down), and, optionally, which T3 project each team's issues start in (default: the workspace):
 
-```yaml
-linear:
-  allow: [ann@example.com]      # who may hand work over: Linear emails or user ids
-  teams:                        # optional: team key → the T3 project its issues start in (default: the workspace)
-    ENG: ~/code/backend
+```bash
+sidekick linear allow ann@example.com      # replaces the list; no names prints it
+sidekick linear team ENG ~/code/backend    # without a folder, removes the team
 ```
 
-Every folder under `teams` must be a T3 Code project too. Restart the daemon and check:
+The person can do the same in the panel: Connections → Linear, under "Who can hand work to sidekick" and "Which project a team's issues run in". Both take effect at once. Every team folder must be a T3 Code project too. Then restart the daemon, so that it connects to the relay, and check:
 
 ```bash
 launchctl kickstart -k gui/$(id -u)/local.sidekick.daemon
 sidekick doctor        # "Linear app" and "Linear mailbox (relay)" should pass
 ```
+
+The same page shows the relay, the token and the credentials. "Change" next to a credential asks for it in a native macOS dialog, so a credential can be replaced there without a terminal; the panel itself never shows or receives the value. A new relay address or relay token takes effect after a daemon restart, which the page offers.
 
 Only one sidekick may connect to a relay at a time: a second connection replaces the first. Each person deploys their own.
 
