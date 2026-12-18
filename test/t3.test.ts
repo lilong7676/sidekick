@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { getMeta, openDb, setMeta, type EventRow, type FeedbackRow, type T3ThreadRow, type T3TriageRow, type WaiterRow } from "../src/db.ts";
 import { claim, CLAIM_TTL_MS, claimOf, INBOX, threadKey } from "../src/desk.ts";
 import { VERSION } from "../src/util.ts";
-import { claimForT3, conversationKey, dispatchT3, feedback, releaseT3Claims, renewT3Claims, route, T3_HOLD_MS, T3_PID, TRIAGE_META, TRIAGE_MODEL, TRIAGE_TIMEOUT_MS, type T3Exec, type T3Options } from "../src/t3.ts";
+import { claimForT3, conversationKey, dispatchT3, feedback, LIVE_MS, type MyMessages, releaseT3Claims, renewT3Claims, route, T3_HOLD_MS, T3_PID, TRIAGE_META, TRIAGE_MODEL, TRIAGE_TIMEOUT_MS, type T3Exec, type T3Options } from "../src/t3.ts";
 
 const freshDb = () => openDb(mkdtempSync(join(tmpdir(), "sidekick-t3-")));
 type Db = ReturnType<typeof openDb>;
@@ -77,7 +77,7 @@ describe("new conversations go to the triage thread", () => {
     const t3 = fakeT3();
     const id = event(db, now, { ts: "100.000001", text: "<@UME> can you check the deploy?" });
     const r = await dispatchT3(db, t3.opts(now));
-    expect(r).toEqual({ sent: 0, started: 0, triaged: 1, routed: [], failed: null });
+    expect(r).toEqual({ sent: 0, started: 0, triaged: 1, answered: 0, routed: [], failed: null });
     const start = t3.calls.find((c) => c.args[1] === "start")!;
     const day = new Date(now);
     expect(start.args).toEqual(["thread", "start", "--title", `Slack 分诊 ${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}`, ...TRIAGE_MODEL, "/ws", "-"]);
@@ -234,8 +234,9 @@ describe("the triage thread decides (sidekick route)", () => {
     t3.calls.length = 0;
     const r = await t3.decideAll(db, now, { decision: "to", target: "import:claudeAgent:mine", reason: "同一个工单 PROJ-123" });
     expect(r).toMatchObject({ sent: 1, started: 0 });
-    expect(t3.calls.map((c) => c.args.slice(0, 3))).toEqual([["thread", "show", "import:claudeAgent:mine"], ["thread", "send", "import:claudeAgent:mine"]]);
-    expect(t3.calls[1]!.input).toStartWith("Sidekick 分诊转来一个 Slack 对话：分诊判断它和本会话在做的事有关（同一个工单 PROJ-123）。");
+    // Whether the thread is busy first (thread list), then the turn.
+    expect(t3.calls.map((c) => c.args.slice(0, 3))).toEqual([["thread", "list", "--project"], ["thread", "show", "import:claudeAgent:mine"], ["thread", "send", "import:claudeAgent:mine"]]);
+    expect(t3.calls[2]!.input).toStartWith("Sidekick 分诊转来一个 Slack 对话：分诊判断它和本会话在做的事有关（同一个工单 PROJ-123）。");
     expect(mapped(db, threadKey("C1", "100.000001"))?.thread_id).toBe("import:claudeAgent:mine");
     expect(waiter(db, threadKey("C1", "100.000001"))?.pid).toBe(T3_PID);
     // more there goes straight to it, not through triage
@@ -298,7 +299,7 @@ describe("the triage thread decides (sidekick route)", () => {
     expect(row(db, more).delivered_at).toBeNull();
     t3.calls.length = 0;
     expect(await t3.decideAll(db, now)).toMatchObject({ sent: 2, started: 1 });
-    expect(t3.calls.map((c) => c.args[1])).toEqual(["start", "show", "send"]);
+    expect(t3.calls.map((c) => c.args[1])).toEqual(["list", "start", "show", "send"]);
     expect(t3.calls.at(-1)!.input).toContain("also this");
     expect(row(db, more).delivered_to).toBe(threadKey("C1", "100.000001"));
   });
@@ -328,10 +329,10 @@ describe("conversations that have a thread", () => {
     const more = event(db, now, { thread_ts: "100.000001", ageSec: 60, text: "<@UME> any news?" });
     t3.calls.length = 0;
     const r = await dispatchT3(db, t3.opts(now));
-    expect(r).toEqual({ sent: 1, started: 0, triaged: 0, routed: [], failed: null });
-    expect(t3.calls.map((c) => c.args.slice(0, 3))).toEqual([["thread", "show", "mcp:t2"], ["thread", "send", "mcp:t2"]]);
-    expect(t3.calls[1]!.input).toStartWith("这个 Slack 对话又有人找你");
-    expect(t3.calls[1]!.input).toContain("any news?");
+    expect(r).toEqual({ sent: 1, started: 0, triaged: 0, answered: 0, routed: [], failed: null });
+    expect(t3.calls.map((c) => c.args.slice(0, 3))).toEqual([["thread", "list", "--project"], ["thread", "show", "mcp:t2"], ["thread", "send", "mcp:t2"]]);
+    expect(t3.calls[2]!.input).toStartWith("这个 Slack 对话又有人找你");
+    expect(t3.calls[2]!.input).toContain("any news?");
     expect(row(db, more).delivered_to).toBe(threadKey("C1", "100.000001"));
   });
 
@@ -638,5 +639,157 @@ describe("sidekick feedback", () => {
       [threadKey("C9", "600.000001"), null, null],
       [threadKey("C9", "700.000001"), null, null],
     ]);
+  });
+});
+
+describe("a busy thread gets nothing until it is free", () => {
+  /** A conversation already in its own thread (mcp:t2; mcp:t1 is the triage thread). */
+  async function inThread(t3: ReturnType<typeof fakeT3>, db: Db, now: number) {
+    event(db, now, { ts: "100.000001", ageSec: 900 });
+    await t3.through(db, now);
+    t3.calls.length = 0;
+  }
+  const sends = (t3: ReturnType<typeof fakeT3>) => t3.calls.filter((c) => c.args[1] === "send");
+
+  test("running: what comes meanwhile waits, then goes as one turn", async () => {
+    const db = freshDb();
+    const now = Date.now();
+    const t3 = fakeT3();
+    await inThread(t3, db, now);
+    t3.listed.set("mcp:t2", { status: "running" });
+    const one = event(db, now, { thread_ts: "100.000001", ageSec: 300, text: "<@UME> one" });
+    expect(await dispatchT3(db, t3.opts(now))).toMatchObject({ sent: 0 });
+    expect(row(db, one).delivered_at).toBeNull();
+    event(db, now, { thread_ts: "100.000001", ageSec: 200, text: "<@UME> two" });
+    await dispatchT3(db, t3.opts(now));
+    expect(sends(t3)).toEqual([]);
+    t3.listed.set("mcp:t2", { status: "idle" });
+    expect(await dispatchT3(db, t3.opts(now))).toMatchObject({ sent: 1 });
+    expect(sends(t3)).toHaveLength(1);
+    expect(sends(t3)[0]!.input).toContain("one");
+    expect(sends(t3)[0]!.input).toContain("two");
+  });
+
+  test("waiting for my answer: a message would answer the question, so it waits", async () => {
+    const db = freshDb();
+    const now = Date.now();
+    const t3 = fakeT3();
+    await inThread(t3, db, now);
+    t3.listed.set("mcp:t2", { status: "idle", waitingForInput: true });
+    event(db, now, { thread_ts: "100.000001", ageSec: 300, text: "<@UME> any news?" });
+    expect(await dispatchT3(db, t3.opts(now))).toMatchObject({ sent: 0 });
+    t3.listed.set("mcp:t2", { status: "idle", waitingForInput: false });
+    expect(await dispatchT3(db, t3.opts(now))).toMatchObject({ sent: 1 });
+  });
+
+  test("a busy triage thread: new conversations wait, then go in one triage turn", async () => {
+    const db = freshDb();
+    const now = Date.now();
+    const t3 = fakeT3();
+    event(db, now, { ts: "100.000001", ageSec: 900 });
+    await dispatchT3(db, t3.opts(now)); // the triage thread mcp:t1
+    t3.listed.set("mcp:t1", { status: "running" });
+    event(db, now, { channel: "C2", ts: "200.000001" });
+    event(db, now, { channel: "C3", ts: "300.000001" });
+    t3.calls.length = 0;
+    expect(await dispatchT3(db, t3.opts(now))).toMatchObject({ triaged: 0 });
+    t3.listed.set("mcp:t1", { status: "idle" });
+    expect(await dispatchT3(db, t3.opts(now))).toMatchObject({ triaged: 2 });
+    expect(sends(t3)).toHaveLength(1);
+    expect(sends(t3)[0]!.input).toContain("## 对话 thread:C2:200.000001");
+    expect(sends(t3)[0]!.input).toContain("## 对话 thread:C3:300.000001");
+  });
+
+  test("triage's decision for a busy thread is carried out once it is free", async () => {
+    const db = freshDb();
+    const now = Date.now();
+    const t3 = fakeT3();
+    t3.known.add("import:claudeAgent:mine");
+    t3.listed.set("import:claudeAgent:mine", { status: "running" });
+    event(db, now, { ts: "100.000001", ageSec: 600 });
+    await dispatchT3(db, t3.opts(now));
+    expect(await t3.decideAll(db, now, { decision: "to", target: "import:claudeAgent:mine", reason: "同一个 PR" })).toMatchObject({ sent: 0, routed: [] });
+    t3.listed.set("import:claudeAgent:mine", { status: "idle" });
+    expect(await dispatchT3(db, t3.opts(now))).toMatchObject({ sent: 1, started: 0 });
+    expect(mapped(db, "thread:C1:100.000001")?.thread_id).toBe("import:claudeAgent:mine");
+  });
+
+  test("when T3 cannot list its threads, messages go as before", async () => {
+    const db = freshDb();
+    const now = Date.now();
+    const t3 = fakeT3();
+    await inThread(t3, db, now);
+    t3.state.noList = true;
+    event(db, now, { thread_ts: "100.000001", ageSec: 300 });
+    expect(await dispatchT3(db, t3.opts(now))).toMatchObject({ sent: 1 });
+  });
+});
+
+describe("a DM I am answering myself", () => {
+  const sec = (ms: number) => Math.floor(ms / 1000);
+  /** My messages in the DM, `ago` seconds before `now`. */
+  const mine = (now: number, list: Array<[number, string]>): MyMessages => async () => list.map(([ago, text]) => ({ ts: `${sec(now) - ago}.000100`, text }));
+
+  test("what I answered is settled as answered and handed to no one", async () => {
+    const db = freshDb();
+    const now = Date.now();
+    const t3 = fakeT3();
+    const asked = event(db, now, { kind: "dm", channel: "D1", ageSec: 600, text: "在吗" });
+    const r = await dispatchT3(db, t3.opts(now, { myMessages: mine(now, [[580, "在"]]) }));
+    expect(r).toMatchObject({ answered: 1, sent: 0, triaged: 0 });
+    expect(row(db, asked)).toMatchObject({ delivered_to: "answered", t3_thread: null });
+    expect(t3.calls.filter((c) => c.args[1] !== "list")).toEqual([]);
+  });
+
+  test("while I am chatting, their new messages wait; once I have been quiet five minutes, they go", async () => {
+    const db = freshDb();
+    const now = Date.now();
+    const t3 = fakeT3();
+    const read = mine(now, [[200, "我看下"]]);
+    const said = event(db, now, { kind: "dm", channel: "D1", ageSec: 120, text: "好的，那 staging 呢" });
+    expect(await dispatchT3(db, t3.opts(now, { myMessages: read }))).toMatchObject({ answered: 0, triaged: 0 });
+    expect(row(db, said).delivered_at).toBeNull();
+    const later = now + LIVE_MS - 200_000 + 1_000;
+    expect(await dispatchT3(db, t3.opts(later, { myMessages: read }))).toMatchObject({ triaged: 1 });
+  });
+
+  test("a reply sidekick sent in my name is not me chatting", async () => {
+    const db = freshDb();
+    const now = Date.now();
+    const t3 = fakeT3();
+    db.prepare(`INSERT INTO approvals (id, task_id, kind, key, payload, status, created_at) VALUES ('a1', 't1', 'outbound', 'k', ?, 'executed', ?)`)
+      .run(JSON.stringify({ kind: "slack.reply", channel: "D1", threadTs: null, text: "部署好了，见 [PR](https://x/1)" }), now - 250_000);
+    event(db, now, { kind: "dm", channel: "D1", ageSec: 300, text: "部署了吗" });
+    const said = event(db, now, { kind: "dm", channel: "D1", ageSec: 120, text: "谢谢，那 staging 呢" });
+    const r = await dispatchT3(db, t3.opts(now, { myMessages: mine(now, [[240, "部署好了，见 <https://x/1|PR>"]]) }));
+    expect(r).toMatchObject({ answered: 0, triaged: 1 });
+    expect(row(db, said).delivered_to).toStartWith("triage:");
+  });
+
+  test("a signed reply, its signature around the text in Slack, is sidekick's too", async () => {
+    const db = freshDb();
+    const now = Date.now();
+    const t3 = fakeT3();
+    db.prepare(`INSERT INTO approvals (id, task_id, kind, key, payload, status, created_at, decided_at) VALUES ('a1', 't1', 'outbound', 'k', ?, 'executed', ?, ?)`)
+      .run(JSON.stringify({ kind: "slack.reply", channel: "D1", threadTs: null, text: "草稿", editedText: "改过的：staging 也好了" }), now - 30 * 3600_000, now - 250_000);
+    const said = event(db, now, { kind: "dm", channel: "D1", ageSec: 300, text: "staging 呢" });
+    const r = await dispatchT3(db, t3.opts(now, { myMessages: mine(now, [[240, "全托管已代你回复 · Sidekick：staging 呢 &gt; 改过的：staging 也好了"]]) }));
+    expect(r).toMatchObject({ answered: 0, triaged: 1 });
+    expect(row(db, said).delivered_to).toStartWith("triage:");
+  });
+
+  test("a DM that cannot be read, and a channel, are handed over as before", async () => {
+    const db = freshDb();
+    const now = Date.now();
+    const t3 = fakeT3();
+    let reads = 0;
+    const failing: MyMessages = async () => {
+      reads++;
+      throw new Error("ratelimited");
+    };
+    event(db, now, { kind: "dm", channel: "D1", ageSec: 120 });
+    event(db, now, { channel: "C1", ageSec: 120 });
+    expect(await dispatchT3(db, t3.opts(now, { myMessages: failing }))).toMatchObject({ triaged: 2 });
+    expect(reads).toBe(1); // only the DM is read
   });
 });

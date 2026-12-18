@@ -39,8 +39,9 @@
 import type { Database } from "bun:sqlite";
 import { join } from "node:path";
 import { getMeta, setMeta, type EventRow, type FeedbackRow, type T3ThreadRow, type T3TriageRow } from "./db.ts";
-import { claim, CLAIM_LOOKBACK_SEC, CLAIM_TTL_MS, eventLine, INBOX, INBOX_MAX_CONVERSATIONS, release, take, threadKey } from "./desk.ts";
+import { claim, CLAIM_LOOKBACK_SEC, CLAIM_TTL_MS, claimOf, DESK_QUIET_MS, eventLine, INBOX, INBOX_MAX_CONVERSATIONS, release, take, threadKey } from "./desk.ts";
 import { isClosing } from "./intake.ts";
+import { normalizeReply } from "./proposals.ts";
 import { shellQuote } from "./runner.ts";
 import type { Me, SlackLink } from "./slack.ts";
 import { clip, HOME, runProcess, SELF, VERSION } from "./util.ts";
@@ -65,6 +66,12 @@ export const TRIAGE_MODEL = ["--provider", "claudeAgent", "--model", "claude-son
 export const TRIAGE_META = "t3.triage";
 /** A triage turn lists at most this many open threads, the most lately active. */
 const TRIAGE_OPEN_MAX = 40;
+
+/**
+ * I am chatting in a DM myself: its new messages wait until I have been quiet this long, and those I
+ * answered are not handed over (plan §5「私聊里我自己在回」).
+ */
+export const LIVE_MS = 5 * 60_000;
 
 export interface T3Run { code: number | null; stdout: string; stderr: string }
 /** Runs `t3` with these arguments (and this stdin). Tests pass a fake. */
@@ -207,22 +214,35 @@ export function triageTurn(items: TriageItem[], open: OpenThread[] | null, day: 
   ].join("\n");
 }
 
-interface ListedThread { threadId?: unknown; title?: unknown; updatedAt?: unknown; pinned?: unknown; settled?: unknown; parentThreadId?: unknown }
+interface ListedThread { threadId?: unknown; title?: unknown; updatedAt?: unknown; pinned?: unknown; settled?: unknown; parentThreadId?: unknown; status?: unknown; waitingForInput?: unknown }
+
+/** The project's threads as `t3 thread list` gives them (not archived ones); null when it cannot. */
+async function listThreads(exec: T3Exec, root: string): Promise<ListedThread[] | null> {
+  const r = await exec(["thread", "list", "--project", root, "--json"]);
+  if (r.code !== 0) return null;
+  try {
+    const listed: unknown = JSON.parse(r.stdout);
+    return Array.isArray(listed) ? (listed as ListedThread[]) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Threads that must not get a turn now: one running (what is sent queues as a turn of its own; held, the
+ * messages go as one turn once it is done), or one waiting for my answer (`t3 thread send` would give
+ * the message to it as my answer).
+ */
+export function busyThreads(listed: ListedThread[] | null): Set<string> {
+  return new Set((listed ?? []).filter((th) => typeof th.threadId === "string" && (th.status === "running" || th.waitingForInput === true)).map((th) => th.threadId as string));
+}
 
 /**
  * The threads open in the project (`t3 thread list` leaves out archived ones; settled ones, subagent
  * threads and the triage threads are left out here), most lately active first; null when `t3` cannot list them.
  */
-async function openThreads(db: Database, exec: T3Exec, root: string): Promise<OpenThread[] | null> {
-  const r = await exec(["thread", "list", "--project", root, "--json"]);
-  if (r.code !== 0) return null;
-  let listed: unknown;
-  try {
-    listed = JSON.parse(r.stdout);
-  } catch {
-    return null;
-  }
-  if (!Array.isArray(listed)) return null;
+function openThreads(db: Database, listed: ListedThread[] | null): OpenThread[] | null {
+  if (!listed) return null;
   const triage = new Set((db.prepare("SELECT DISTINCT triage_thread FROM t3_triage").all() as Array<{ triage_thread: string }>).map((x) => x.triage_thread));
   try {
     const t = JSON.parse(getMeta(db, TRIAGE_META) ?? "null") as { id?: unknown } | null;
@@ -233,7 +253,7 @@ async function openThreads(db: Database, exec: T3Exec, root: string): Promise<Op
     held.set(row.thread_id, [...(held.get(row.thread_id) ?? []), row.conversation]);
   }
   const open: OpenThread[] = [];
-  for (const th of listed as ListedThread[]) {
+  for (const th of listed) {
     if (typeof th.threadId !== "string" || th.settled === true || th.parentThreadId || triage.has(th.threadId)) continue;
     open.push({
       threadId: th.threadId,
@@ -316,7 +336,12 @@ export interface T3Options {
   dmMergeHours: number | null;
   /** A rule leaves this inbox message out (intake.ts inboxSkip). */
   skip?: (ev: EventRow) => boolean;
+  /** My own messages in a DM since then, to see whether I am answering it myself (slack.ts myMessagesSince). */
+  myMessages?: MyMessages;
 }
+
+/** My messages in a conversation (a thread when `threadTs`) after `sinceSec`, oldest first. */
+export type MyMessages = (channel: string, threadTs: string | null, sinceSec: number) => Promise<Array<{ ts: string; text: string }>>;
 
 export interface T3Tick {
   /** Conversations handed to a working thread, and how many of them got a new one. */
@@ -324,10 +349,69 @@ export interface T3Tick {
   started: number;
   /** New conversations handed to the triage thread. */
   triaged: number;
+  /** DM messages I answered myself in Slack: not handed over. */
+  answered: number;
   /** The triage decisions carried out, for the log. */
   routed: Array<Pick<T3TriageRow, "conversation" | "decision" | "target" | "reason">>;
   /** Handing over stopped here: T3 was not running, or `t3` failed. What was left goes back undelivered. */
   failed: { down: boolean; error: string; waitingSince: number } | null;
+}
+
+/**
+ * Conversations whose messages this pass may hand over (in a Slack thread T3 holds, or the inbox's: no
+ * one else claimed them; desk.ts take) and that have gone quiet (DESK_QUIET_MS), oldest message first.
+ */
+function readyConversations(db: Database, now: number): Map<string, EventRow[]> {
+  const rows = db.prepare(`SELECT * FROM events WHERE source = 'slack' AND task_id IS NULL AND delivered_at IS NULL
+                           AND kind IN ('dm', 'mention', 'reply') ORDER BY CAST(ts AS REAL)`).all() as EventRow[];
+  const t3Held = new Set((db.prepare("SELECT key FROM waiters WHERE pid = ? AND seen_at > ?").all(T3_PID, now - CLAIM_TTL_MS) as Array<{ key: string }>).map((w) => w.key));
+  const by = new Map<string, EventRow[]>();
+  for (const ev of rows) {
+    const k = conversationKey(ev);
+    if (!t3Held.has(k) && (ev.kind === "reply" || claimOf(db, ev, now))) continue;
+    by.set(k, [...(by.get(k) ?? []), ev]);
+  }
+  for (const [k, evs] of by) if (Number(evs.at(-1)!.ts) * 1000 > now - DESK_QUIET_MS) by.delete(k);
+  return by;
+}
+
+/**
+ * In a DM I am chatting in myself, sidekick stays out (2026-12-18). The messages before my latest one I
+ * answered: they are settled as "answered" and handed to no one. If I spoke within LIVE_MS, the rest wait
+ * for me too; once I have been quiet that long, what I left unanswered is handed over as usual. Replies
+ * sidekick sent in my name (approvals) are not me chatting. A DM that cannot be read is handed over as before.
+ */
+async function answeringMyself(db: Database, ready: Map<string, EventRow[]>, read: MyMessages, now: number): Promise<{ hold: Set<string>; answered: number }> {
+  const hold = new Set<string>();
+  let answered = 0;
+  const settle = db.prepare("UPDATE events SET delivered_at = ?, delivered_to = 'answered' WHERE id = ? AND delivered_at IS NULL");
+  for (const [k, evs] of ready) {
+    const channel = evs[0]!.channel;
+    if (!channel?.startsWith("D")) continue;
+    const threadTs = k.startsWith("thread:") ? k.split(":")[2]! : null;
+    let mine: Array<{ ts: string; text: string }>;
+    try {
+      mine = await read(channel, threadTs, Math.floor(Number(evs[0]!.ts) - LIVE_MS / 1000));
+    } catch {
+      continue;
+    }
+    // A signed reply reaches Slack with its signature around the text, so a message that contains one
+    // of these was sidekick's. A short reply that happens to sit inside one of mine only sends me back
+    // to handing the conversation over.
+    const sidekicks = (db.prepare(`SELECT COALESCE(json_extract(payload, '$.editedText'), json_extract(payload, '$.text')) AS text FROM approvals
+                                   WHERE kind = 'outbound' AND status = 'executed' AND json_extract(payload, '$.channel') = ? AND COALESCE(decided_at, created_at) > ?`)
+      .all(channel, now - 24 * 3600_000) as Array<{ text: string | null }>).map((r) => normalizeReply(r.text ?? "")).filter(Boolean);
+    const own = mine.filter((m) => !sidekicks.some((s) => normalizeReply(m.text).includes(s)));
+    if (!own.length) continue;
+    const last = Math.max(...own.map((m) => Number(m.ts)));
+    const open = evs.filter((ev) => {
+      if (Number(ev.ts) >= last) return true;
+      answered += settle.run(now, ev.id).changes;
+      return false;
+    });
+    if (open.length && last * 1000 > now - LIVE_MS) hold.add(k);
+  }
+  return { hold, answered };
 }
 
 /**
@@ -343,15 +427,24 @@ export async function dispatchT3(db: Database, o: T3Options): Promise<T3Tick> {
   const exec = o.exec ?? t3Exec;
   renewT3Claims(db, now);
   release(db, INBOX); // a desktop inbox still waiting from before the switch lets go (its wait ends)
-  const tick: T3Tick = { sent: 0, started: 0, triaged: 0, routed: [], failed: null };
+  const tick: T3Tick = { sent: 0, started: 0, triaged: 0, answered: 0, routed: [], failed: null };
   const stop = (r: T3Run, waiting: EventRow[]) => {
     tick.failed = { down: t3Down(r), error: clip(r.stderr || r.stdout, 300), waitingSince: Math.min(...waiting.map((ev) => ev.received_at)) };
     return tick;
   };
 
   db.prepare("UPDATE t3_triage SET decision = 'timeout', decided_at = ? WHERE decision IS NULL AND sent_at <= ?").run(now, now - TRIAGE_TIMEOUT_MS);
+  const decided = db.prepare("SELECT * FROM t3_triage WHERE decision IS NOT NULL AND done_at IS NULL ORDER BY id").all() as T3TriageRow[];
+  const ready = readyConversations(db, now);
+  // Which threads are busy, read once a pass, and only when something may be handed over.
+  const listed = ready.size || decided.some((d) => d.decision === "to") ? await listThreads(exec, o.root) : null;
+  const busy = busyThreads(listed);
+  const live = o.myMessages && ready.size ? await answeringMyself(db, ready, o.myMessages, now) : { hold: new Set<string>(), answered: 0 };
+  tick.answered = live.answered;
+
   const done = db.prepare("UPDATE t3_triage SET done_at = ? WHERE id = ?");
-  for (const d of db.prepare("SELECT * FROM t3_triage WHERE decision IS NOT NULL AND done_at IS NULL ORDER BY id").all() as T3TriageRow[]) {
+  for (const d of decided) {
+    if (d.decision === "to" && d.target && busy.has(d.target)) continue; // once it is free, as one turn
     const events = db.prepare("SELECT * FROM events WHERE delivered_to = ? ORDER BY CAST(ts AS REAL)").all(`triage:${d.id}`) as EventRow[];
     const lines = events.map((ev) => eventLine(o.me, ev));
     let target: string | null = null;
@@ -376,7 +469,14 @@ export async function dispatchT3(db: Database, o: T3Options): Promise<T3Tick> {
   }
 
   const waiting = new Set((db.prepare("SELECT conversation FROM t3_triage WHERE done_at IS NULL").all() as Array<{ conversation: string }>).map((r) => r.conversation));
-  const hold = (ev: EventRow) => waiting.has(conversationKey(ev));
+  const triageNow = currentTriage(db, localDay(now));
+  /** Not now: waiting for triage, I am answering it myself, or the thread it would go to is busy. */
+  const hold = (ev: EventRow) => {
+    const k = conversationKey(ev);
+    if (waiting.has(k) || live.hold.has(k)) return true;
+    const to = mappedThread(db, k, ev, now, o.dmMergeHours)?.thread_id ?? triageNow;
+    return to !== null && busy.has(to);
+  };
   const batches: Array<{ conversation: string; events: EventRow[] }> = [];
   const held = db.prepare("SELECT key FROM waiters WHERE pid = ? AND key LIKE 'thread:%' AND seen_at > ?").all(T3_PID, now - CLAIM_TTL_MS) as Array<{ key: string }>;
   for (const { key } of held) {
@@ -413,7 +513,7 @@ export async function dispatchT3(db: Database, o: T3Options): Promise<T3Tick> {
   if (!toTriage.length) return tick;
 
   const items = toTriage.map((b) => ({ conversation: b.conversation, previous: b.previous, lines: b.events.map((ev) => eventLine(o.me, ev)) }));
-  const open = await openThreads(db, exec, o.root);
+  const open = openThreads(db, listed ?? (await listThreads(exec, o.root)));
   const day = localDay(now);
   let triage = currentTriage(db, day);
   if (triage) {

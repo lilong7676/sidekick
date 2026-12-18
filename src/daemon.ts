@@ -17,7 +17,7 @@ import { checkForUpdate, type UpdateInfo } from "./update.ts";
 import type { RunHandle } from "./runner.ts";
 import { setLang, t } from "./i18n.ts";
 import { effectiveMode, loadSettings, pickupEmoji, timetableSwitch, uiLang } from "./settings.ts";
-import { cachedMe, collectSlack, collectWatched, dmSelf, keepSocketMessage, myFirstMessageSince } from "./slack.ts";
+import { cachedMe, collectSlack, collectWatched, dmSelf, keepSocketMessage, myFirstMessageSince, myMessagesSince } from "./slack.ts";
 import { settleProposals } from "./proposals.ts";
 import { claimOf, type DeskStatus, INBOX_STALE_MS, inboxBacklog, inboxHeld, strandedInbox, WATCH_POLL_MS, WATCH_SAFETY_MS, watchedThreads } from "./desk.ts";
 import { dispatchT3, releaseT3Claims } from "./t3.ts";
@@ -358,7 +358,11 @@ export async function runDaemon(profiles: Profile[], opts: DaemonOptions = {}): 
         if (settings.handler === "sidekick") intakeSlack(db);
         else if (settings.handler === "t3") {
           if (s === first && slackOn(profile)) {
-            const r = await dispatchT3(db, { root: profile.root, me: cachedMe(db), dmMergeHours: settings.dmMergeHours, skip: inboxSkip() });
+            const r = await dispatchT3(db, {
+              root: profile.root, me: cachedMe(db), dmMergeHours: settings.dmMergeHours, skip: inboxSkip(),
+              myMessages: (channel, threadTs, sinceSec) => myMessagesSince(db, channel, threadTs, sinceSec),
+            });
+            if (r.answered) log(`t3: ${r.answered} DM message(s) I answered myself, not handed over`);
             for (const d of r.routed) log(`t3: triage ${d.decision} ${d.conversation}${d.target ? ` → ${d.target}` : ""}${d.reason ? ` (${d.reason})` : ""}`);
             if (r.sent) log(`t3: handed ${r.sent} conversation(s) to T3 Code, ${r.started} in new thread(s)`);
             if (r.triaged) log(`t3: ${r.triaged} new conversation(s) to the triage thread`);

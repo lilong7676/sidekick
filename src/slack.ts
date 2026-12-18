@@ -479,14 +479,19 @@ export async function myMessageSince(db: Database, channel: string, threadTs: st
 
 /** Like myMessageSince, with the message's ts. */
 export async function myFirstMessageSince(db: Database, channel: string, threadTs: string | null, sinceSec: number): Promise<{ ts: string; text: string } | null> {
+  return (await myMessagesSince(db, channel, threadTs, sinceSec))[0] ?? null;
+}
+
+/** Every message I posted in this conversation (or thread) after `sinceSec`, oldest first. */
+export async function myMessagesSince(db: Database, channel: string, threadTs: string | null, sinceSec: number): Promise<Array<{ ts: string; text: string }>> {
   const me = await whoami(db);
   const args = ["conversations", "read", channel, "--oldest", String(sinceSec), "--limit", "100"];
   if (threadTs) args.push("--thread-ts", threadTs);
   const data = await slackJson<{ messages?: Array<{ ts: string; user?: string; bot_id?: string; text?: string }> }>(args);
-  const mine = (data.messages ?? [])
+  return (data.messages ?? [])
     .filter((m) => m.user === me.userId && Number(m.ts) > sinceSec) // a thread read always includes its parent
-    .sort((a, b) => Number(a.ts) - Number(b.ts));
-  return mine.length ? { ts: String(mine[0].ts), text: mine[0].text ?? "" } : null;
+    .sort((a, b) => Number(a.ts) - Number(b.ts))
+    .map((m) => ({ ts: String(m.ts), text: m.text ?? "" }));
 }
 
 // ---- daemon-only writes ----------------------------------------------------------------------------
