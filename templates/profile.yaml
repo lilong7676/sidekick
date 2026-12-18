@@ -47,3 +47,10 @@ notify:
   macos: true
   # 有事要你处理时，在 Slack 里给你自己发一条私信，手机上也能看到
   slackSelfDm: true
+
+# Linear（可选）：派给你的 Linear app 的 issue、在评论里 @ 它的，开一个 T3 Code 会话处理。
+# 要先部署 relay、建 Linear app，步骤见 sidekick 仓库的 docs/setup.md「Linear」。不用就别写这一段。
+# linear:
+#   allow: [you@example.com]       # 谁派的活接：Linear 邮箱或用户 id；别人派的会被婉拒
+#   teams:                          # 可选：team key → 这个 team 的 issue 在哪个 T3 项目里开会话；没写的用本工作区
+#     ENG: ~/code/backend

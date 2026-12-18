@@ -16,9 +16,11 @@ import { cachedMe, collectSlack, draftById, parsePermalink } from "./slack.ts";
 import { inboxSkip, intakeSlack, isClosing } from "./intake.ts";
 import { claim, CLAIM_LOOKBACK_SEC, deskGuide, deskReply, type DeskTarget, dmTarget, eventLine, INBOX, INBOX_MAX_CONVERSATIONS, poll, type Poll, release, REPLY_WAIT_MS, threadKey, threadTarget, WAIT_POLL_MS } from "./desk.ts";
 import { claimForT3, feedback, route, TRIAGE_TIMEOUT_MS } from "./t3.ts";
+import { type ActivityContent, LINEAR_FILE, linearApi, linearGuide, loadLinearStore, saveLinearStore, sessionOfThread, showSession, stoppedSession } from "./linear.ts";
 import { acknowledge } from "./pickup.ts";
 import { recordProposal, REPLY_KINDS, replyKind } from "./proposals.ts";
 import { startTaskRun } from "./handle.ts";
+import { useWorkspace } from "./setup.ts";
 import { clip, log, setLogDir, VERSION } from "./util.ts";
 import { setLang, t } from "./i18n.ts";
 import { effectiveMode, loadSettings, pickupEmoji, uiLang } from "./settings.ts";
@@ -50,6 +52,9 @@ function printTasks(rows: TaskRow[]): void {
   for (const r of rows) console.log(`${r.id}  ${r.status.padEnd(14)} ${time(r.updated_at)}  ${r.title}`);
 }
 
+/** The install and configuration guide an agent can follow (docs/setup.md). */
+const SETUP_DOC = "https://github.com/lilong7676/sidekick/blob/main/docs/setup.md";
+
 const help = () => t(`sidekick — 本机的 agent 调度器
 
   sidekick daemon [--no-slack]         常驻：采集 → 建任务 → 处理 → 审批执行 → 通知，并提供本机 API 和网页（--no-slack 完全不碰 Slack，测试用）
@@ -75,9 +80,17 @@ const help = () => t(`sidekick — 本机的 agent 调度器
   sidekick desk-guide [--triage]       Claude 桌面 app 的会话怎么用上面这几条命令（工作区的 skill slack-desk 让会话先跑它）；在 T3 Code 的会话里跑，打印 T3 的用法；--triage 打印 T3 分诊会话的用法
   sidekick route --conversation <key> (--to <会话 id> --reason <证据> | --new --reason <理由> | --skip --reason <理由>)   T3 的 Slack 分诊会话交结论：转给已有会话、新开会话，或不用回
   sidekick feedback --permalink <链接> --note <哪里不对> [--expected <会话 id>|new|skip]   记下你对一个 Slack 对话去向的纠正（T3），用来调分诊；--expected 是开着的会话时，顺手把这个对话改交给它
+  sidekick linear guide                Linear 派活开的 T3 会话怎么处理（派活的第一条消息让会话先跑它）
+  sidekick linear show [--session <id>]   打印本会话的 Linear issue、评论和 session 历史（从 T3CODE_THREAD_ID 认出 session）
+  sidekick linear say --type thought|elicitation|response|error --body-file <文件>   在本会话的 Linear session 里发一条 activity；--type action 时用 --action <在做什么> --parameter <对象> [--result-file <文件>]
+  sidekick linear set clientId|clientSecret|relayUrl|relayToken   从 stdin 读值，存进 ~/.config/sidekick/linear.json（0600）
+  sidekick linear whoami [--org-id]    用存着的 client id / secret 换 token，打印 app 和 workspace（--org-id 只打印 workspace id，给 relay 的 secret 用）
+  sidekick setup <文件夹>              用这个文件夹当工作区：没有 sidekick/profile.yaml 的按模板建好，之后重启 daemon
   sidekick doctor                      体检：每一项不通过都给出修法（菜单栏面板 → 设置 → 诊断 是同一套）
   sidekick --version                   版本号
-  全局：--profile <名字>`, `sidekick — a local agent dispatcher
+  全局：--profile <名字>
+
+  安装和配置的完整说明（写给 agent，也给人看）：${SETUP_DOC}`, `sidekick — a local agent dispatcher
 
   sidekick daemon [--no-slack]         Run in the background: collect → create tasks → process → carry out approvals → notify, and serve the local API and panel (--no-slack never touches Slack, for testing)
   sidekick tick                        Collect once and turn new messages into tasks
@@ -102,9 +115,17 @@ const help = () => t(`sidekick — 本机的 agent 调度器
   sidekick desk-guide [--triage]       How a Claude desktop app session uses the commands above (the workspace's skill slack-desk has the session run it first); run in a T3 Code thread, the T3 how-to; --triage, the T3 triage thread's
   sidekick route --conversation <key> (--to <thread id> --reason <evidence> | --new --reason <why> | --skip --reason <why>)   The Slack triage thread in T3 decides: hand to an open thread, start a new one, or no answer needed
   sidekick feedback --permalink <link> --note <what went wrong> [--expected <thread id>|new|skip]   Keep your correction of where a Slack conversation went (T3), for tuning triage; expecting an open thread also moves the conversation to it
+  sidekick linear guide                How a T3 thread opened for Linear works (the first message of a delegation has it run this first)
+  sidekick linear show [--session <id>]   Print this thread's Linear issue, comments and session history (the session comes from T3CODE_THREAD_ID)
+  sidekick linear say --type thought|elicitation|response|error --body-file <file>   Post an activity in this thread's Linear session; with --type action, --action <doing what> --parameter <on what> [--result-file <file>]
+  sidekick linear set clientId|clientSecret|relayUrl|relayToken   Read the value from stdin into ~/.config/sidekick/linear.json (0600)
+  sidekick linear whoami [--org-id]    Get a token with the saved client id / secret and print the app and the workspace (--org-id: only the workspace id, for the relay's secret)
+  sidekick setup <folder>              Use this folder as the workspace: one without sidekick/profile.yaml gets one from the templates; restart the daemon afterwards
   sidekick doctor                      Diagnostics: every failing check says how to fix it (same as menu bar panel → Settings → Diagnostics)
   sidekick --version                   Version
-  Global: --profile <name>`);
+  Global: --profile <name>
+
+  How to install and configure everything (written for agents, readable by people): ${SETUP_DOC}`);
 
 async function main(): Promise<void> {
   switch (cmd) {
@@ -385,6 +406,24 @@ async function main(): Promise<void> {
     case "desk-guide":
       return void process.stdout.write(deskGuide(process.env, { triage: has("triage") }));
 
+    case "linear":
+      return linearCommand();
+
+    case "setup": {
+      const folder = positional(0);
+      if (!folder) throw new Error(t("用法：sidekick setup <工作区文件夹>", "Usage: sidekick setup <workspace folder>"));
+      const r = useWorkspace(folder);
+      console.log(t(`工作区：${r.root}`, `Workspace: ${r.root}`));
+      console.log(r.created.length
+        ? t(`按模板建好了：${r.created.join("、")}`, `Created from the templates: ${r.created.join(", ")}`)
+        : t("文件夹里已经有 sidekick/profile.yaml，没动它。", "The folder already has sidekick/profile.yaml; left as is."));
+      console.log(t(
+        `重启 daemon 生效：launchctl kickstart -k gui/${process.getuid?.() ?? "$(id -u)"}/local.sidekick.daemon`,
+        `Restart the daemon for it to take effect: launchctl kickstart -k gui/${process.getuid?.() ?? "$(id -u)"}/local.sidekick.daemon`,
+      ));
+      return;
+    }
+
     case "doctor": {
       let profile: Profile | null = null;
       let profileError: string | undefined;
@@ -409,6 +448,92 @@ async function main(): Promise<void> {
     default:
       console.log(help());
   }
+}
+
+/** Files `sidekick linear say` never posts, whatever a thread was talked into (Linear content is anyone's). */
+const SECRET_FILE = /(^|\/)(\.env(\.[^/]*)?|[^/]*\.(pem|key|p12|pfx)|id_(rsa|ed25519|ecdsa)[^/]*|credentials[^/]*|secrets\.[^/]*|linear\.json|runtime\.json)$/i;
+
+function readBody(file: string): string {
+  if (SECRET_FILE.test(file) && !/\.env\.(example|sample|template)$/i.test(file)) {
+    throw new Error(t(`不发 ${file}：看起来是密钥或凭证文件。`, `Not posting ${file}: it looks like a key or credentials file.`));
+  }
+  const text = readFileSync(file, "utf8").trim();
+  if (!text) throw new Error(t(`${file} 是空的`, `${file} is empty`));
+  if (text.length > 20_000) throw new Error(t(`${file} 超过 2 万字，拆短一点`, `${file} is over 20,000 characters; make it shorter`));
+  return text;
+}
+
+/** `sidekick linear …`: a T3 thread working a Linear session reads it and answers it (linear.ts, templates/linear.md). */
+async function linearCommand(): Promise<void> {
+  const sub = argv[1];
+  if (sub === "guide") return void process.stdout.write(linearGuide());
+  if (sub === "set") {
+    const key = argv[2] as "clientId" | "clientSecret" | "relayUrl" | "relayToken";
+    if (!["clientId", "clientSecret", "relayUrl", "relayToken"].includes(key)) {
+      throw new Error(t("用法：sidekick linear set clientId|clientSecret|relayUrl|relayToken < 存着值的文件", "Usage: sidekick linear set clientId|clientSecret|relayUrl|relayToken < file holding the value"));
+    }
+    const value = (await Bun.stdin.text()).trim();
+    if (!value || /\s/.test(value)) throw new Error(t("stdin 里没有值（或者带了空白）", "No value on stdin (or it has spaces in it)"));
+    if (key === "relayUrl" && !/^https:\/\/[^/\s]+\/?$/.test(value)) throw new Error(t("relayUrl 要写 Worker 的根地址，比如 https://sidekick-relay.<子域>.workers.dev", "relayUrl is the Worker's root address, e.g. https://sidekick-relay.<subdomain>.workers.dev"));
+    const store = loadLinearStore();
+    // Another app's id or secret: the token got with the old one is no longer this app's.
+    const next = { ...store, [key]: value, ...(key === "clientId" || key === "clientSecret" ? { accessToken: undefined, expiresAt: undefined } : {}) };
+    saveLinearStore(next);
+    console.log(t(`${key} 已存进 ${LINEAR_FILE}`, `${key} saved in ${LINEAR_FILE}`));
+    return;
+  }
+  if (sub === "whoami") {
+    const me = await linearApi().viewer();
+    if (has("org-id")) return void process.stdout.write(me.organization.id);
+    console.log(t(
+      `app「${me.name}」（${me.id}${me.app ? "" : "，不是 app"}），workspace ${me.organization.name}（${me.organization.urlKey}，id ${me.organization.id}）`,
+      `App "${me.name}" (${me.id}${me.app ? "" : ", not an app"}), workspace ${me.organization.name} (${me.organization.urlKey}, id ${me.organization.id})`,
+    ));
+    return;
+  }
+  if (sub !== "show" && sub !== "say") {
+    throw new Error(t("用法：sidekick linear guide | show | say | set | whoami（sidekick --help 看参数）", "Usage: sidekick linear guide | show | say | set | whoami (sidekick --help for options)"));
+  }
+  const { db } = ctx();
+  const thread = process.env.T3CODE_THREAD_ID;
+  const sessionId = flag("session") ?? (thread ? sessionOfThread(db, thread) : null);
+  if (!sessionId || !/^[A-Za-z0-9-]{1,64}$/.test(sessionId)) {
+    throw new Error(t(
+      "本会话不是 Sidekick 为 Linear 派活开的，认不出是哪个 session（调试时用 --session <id>）。",
+      "This thread was not opened by sidekick for Linear, so there is no session to name (for debugging, --session <id>).",
+    ));
+  }
+  const api = linearApi();
+  if (sub === "show") {
+    const view = await api.session(sessionId);
+    if (!view) throw new Error(t(`Linear 里没有 session ${sessionId}`, `Linear has no session ${sessionId}`));
+    return void process.stdout.write(showSession(view));
+  }
+  const type = flag("type");
+  let content: ActivityContent;
+  if (type === "action") {
+    const action = flag("action")?.trim();
+    const parameter = flag("parameter")?.trim();
+    if (!action || !parameter) throw new Error(t("用法：sidekick linear say --type action --action <在做什么> --parameter <对象> [--result-file <文件>]", "Usage: sidekick linear say --type action --action <doing what> --parameter <on what> [--result-file <file>]"));
+    const resultFile = flag("result-file");
+    content = { type, action: action.slice(0, 200), parameter: parameter.slice(0, 2000), ...(resultFile ? { result: readBody(resultFile) } : {}) };
+  } else if (type === "thought" || type === "elicitation" || type === "response" || type === "error") {
+    const file = flag("body-file");
+    if (!file) throw new Error(t(`用法：sidekick linear say --type ${type} --body-file <文件>`, `Usage: sidekick linear say --type ${type} --body-file <file>`));
+    content = { type, body: readBody(file) };
+  } else {
+    throw new Error(t("--type 只能是 thought、action、elicitation、response、error", "--type is one of thought, action, elicitation, response, error"));
+  }
+  if (stoppedSession(db, sessionId)) {
+    console.error(t(
+      "使用者已经在 Linear 里停止了这个任务，没发。停下手上的事，等他在 Linear 里追问。",
+      "The user stopped this task in Linear; nothing posted. Stop what you are doing and wait for them to ask again in Linear.",
+    ));
+    process.exitCode = 1;
+    return;
+  }
+  await api.say(sessionId, content);
+  console.log(t(`已在 Linear 发出 ${type}。`, `Posted the ${type} in Linear.`));
 }
 
 /** Why `sidekick wait --inbox` gets nothing: Slack is not handed to the Claude desktop app. */

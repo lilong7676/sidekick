@@ -214,10 +214,10 @@ export function triageTurn(items: TriageItem[], open: OpenThread[] | null, day: 
   ].join("\n");
 }
 
-interface ListedThread { threadId?: unknown; title?: unknown; updatedAt?: unknown; pinned?: unknown; settled?: unknown; parentThreadId?: unknown; status?: unknown; waitingForInput?: unknown }
+export interface ListedThread { threadId?: unknown; title?: unknown; updatedAt?: unknown; pinned?: unknown; settled?: unknown; parentThreadId?: unknown; status?: unknown; waitingForInput?: unknown }
 
 /** The project's threads as `t3 thread list` gives them (not archived ones); null when it cannot. */
-async function listThreads(exec: T3Exec, root: string): Promise<ListedThread[] | null> {
+export async function listThreads(exec: T3Exec, root: string): Promise<ListedThread[] | null> {
   const r = await exec(["thread", "list", "--project", root, "--json"]);
   if (r.code !== 0) return null;
   try {
@@ -271,7 +271,7 @@ function openThreads(db: Database, listed: ListedThread[] | null): OpenThread[] 
  * Send a turn to a T3 thread that is still open: true once sent. False when it is archived or gone, or
  * `t3` would not send there: it is not written to again. The failed run when T3 is not running.
  */
-async function sendTo(exec: T3Exec, threadId: string, message: string): Promise<boolean | T3Run> {
+export async function sendTo(exec: T3Exec, threadId: string, message: string): Promise<boolean | T3Run> {
   const shown = await exec(["thread", "show", threadId, "--json", "--messages", "0"]);
   if (t3Down(shown)) return shown;
   let archived = true; // not found: as good as archived
@@ -287,7 +287,7 @@ async function sendTo(exec: T3Exec, threadId: string, message: string): Promise<
 }
 
 /** Start a thread in the workspace (on the model `model` names, else the project's default): its id, or the failed run. */
-async function startThread(exec: T3Exec, root: string, title: string, message: string, model: string[] = []): Promise<string | T3Run> {
+export async function startThread(exec: T3Exec, root: string, title: string, message: string, model: string[] = []): Promise<string | T3Run> {
   const started = await exec(["thread", "start", "--title", title, ...model, root, "-"], message);
   const threadId = started.stdout.trim().split("\n").at(-1)?.trim() ?? "";
   return started.code === 0 && threadId ? threadId : started;
@@ -600,4 +600,44 @@ export async function t3Status(root: string, exec: T3Exec = t3Exec): Promise<"ok
   if (t3Down(r)) return "down";
   if (/No T3 Code project matches/i.test(r.stderr)) return "no-project";
   return { error: clip(r.stderr || r.stdout || `exit ${r.code}`, 300) };
+}
+
+/**
+ * A thread sidekick handed work to (a Slack conversation, a Linear session, or the triage thread), in
+ * the last T3_HOLD_MS, is running a turn in one of these projects.
+ */
+export async function sidekickThreadsRunning(db: Database, roots: string[], exec: T3Exec = t3Exec, now = Date.now()): Promise<boolean> {
+  const ours = new Set([
+    ...(db.prepare("SELECT thread_id FROM t3_threads WHERE sent_at > ?").all(now - T3_HOLD_MS) as Array<{ thread_id: string }>).map((r) => r.thread_id),
+    ...(db.prepare("SELECT DISTINCT triage_thread FROM t3_triage WHERE sent_at > ?").all(now - T3_HOLD_MS) as Array<{ triage_thread: string }>).map((r) => r.triage_thread),
+  ]);
+  if (!ours.size) return false;
+  for (const root of new Set(roots)) {
+    const listed = await listThreads(exec, root);
+    if (listed?.some((th) => typeof th.threadId === "string" && ours.has(th.threadId) && th.status === "running")) return true;
+  }
+  return false;
+}
+
+/**
+ * While a thread sidekick handed work to runs, the Mac does not idle-sleep (plan §4「Linear」): a
+ * `caffeinate -i` tied to the daemon's pid, so it never outlives the daemon. A closed lid still sleeps;
+ * what comes meanwhile waits in the relay (Linear) or is collected on waking (Slack).
+ */
+export class KeepAwake {
+  private proc: ReturnType<typeof Bun.spawn> | null = null;
+
+  set(on: boolean): boolean {
+    const running = this.proc !== null && this.proc.exitCode === null && !this.proc.killed;
+    if (on && !running) {
+      this.proc = Bun.spawn(["/usr/bin/caffeinate", "-i", "-w", String(process.pid)], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+      return true;
+    }
+    if (!on && running) {
+      this.proc!.kill();
+      this.proc = null;
+      return true;
+    }
+    return false;
+  }
 }

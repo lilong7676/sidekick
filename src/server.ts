@@ -16,6 +16,7 @@ import type { DeskStatus } from "./desk.ts";
 import type { AutoDoctor, DoctorReport } from "./doctor.ts";
 import { MAX_PERSONA_CHARS, PERSONA_TEMPLATE, PersonaConflict, readPersona, refinePrompt, writePersona } from "./persona.ts";
 import type { SlackStatus } from "./realtime.ts";
+import type { LinearStatus } from "./linear.ts";
 import { trialSamples, type Trials } from "./trial.ts";
 import { addManualTask, cancel, clearFinished, continueInClaude, deleteTask, mute, processNow, unmute, slackPeople, fingerprint, handback, listTasks, parseLogLine, pendingApprovals, readRunLog, recentlyDeletedDrafts, stateSummary, takeover, taskDetail, type TaskFilter } from "./queries.ts";
 import { EFFORTS, loadSettings, MODELS, pickupEmoji, readEngineConfig, updateSettings } from "./settings.ts";
@@ -73,6 +74,8 @@ export interface ServerDeps {
   desk?: () => DeskStatus | null;
   /** A newer Sidekick on GitHub Releases (update.ts), or null. */
   update?: () => UpdateInfo | null;
+  /** The relay connection for Linear (relay.ts), or null when Linear is off. */
+  linear?: () => LinearStatus | null;
   doctor?: Pick<AutoDoctor, "report" | "runNow">;
   /** settings.json changed: apply what can be applied without a restart (realtime, poll interval). */
   onSettingsChanged?: () => void;
@@ -244,7 +247,7 @@ const restartSoon = () => setTimeout(() => process.kill(process.pid, "SIGTERM"),
 
 export function startServer(deps: ServerDeps): Served {
   const { profile, db } = deps;
-  const live = () => ({ slack: deps.slack?.() ?? null, desk: deps.desk?.() ?? null, doctor: doctorSummary(deps.doctor?.report()), update: deps.update?.() ?? null, installCommand: INSTALL_COMMAND });
+  const live = () => ({ slack: deps.slack?.() ?? null, desk: deps.desk?.() ?? null, linear: deps.linear?.() ?? null, doctor: doctorSummary(deps.doctor?.report()), update: deps.update?.() ?? null, installCommand: INSTALL_COMMAND });
   return launch(deps, (authed) => ({
     "/": index,
     "/api/state": {

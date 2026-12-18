@@ -118,6 +118,7 @@ new → queued → running ─┬→ done / closed
 | GitHub | `gh api notifications`（participating），用 `since` 拉增量，间隔跟随 `X-Poll-Interval` | thread id + updated_at | 不标已读，保持只读 |
 | Jira | `acli jira workitem search --jql '<profile jql> AND updated >= "<上次>"' --json`，命中的单再用 `view` / `comment list` 看变了什么 | key + 最新评论 id + 状态 | acli 已 OAuth 登录。search 的 JSON 不带 updated 字段，所以靠 JQL 的时间窗 + 二次查询 |
 | 手动 | app 输入框，或 `sidekick add "<文字或链接>"` | 无 | 一期测试主要靠它 |
+| Linear | 派活：使用者自己的 Cloudflare Worker 收 webhook、暂存，daemon 用 WebSocket 取。@我：personal API key 读通知收件箱（`issueCommentMention`） | 派活按 session id + activity id，@我 按通知 id | Phase 5.0 已实测，见下面「Linear」 |
 
 **机器人按发信人账号判断**（2026-11-27，会话 5da78574；`slack.ts` 的 `isBotMessage`）。有人通过助手 app 代发消息（Slack 里的 Claude、内部的助手），消息会带上那个 app 的 `bot_id`，但发信人是本人，和真正的 bot 回复在消息上看不出区别。所以由发信人账号决定（`users info` 的 `is_bot`），不是机器人账号就当人发的处理；每个账号只查一次，连同名字缓存在账本 meta 的 `slack.users` 里。search 结果不带 `bot_id`，机器人账号发的私信也靠账号认出来。查不到的账号，消息带 `bot_id` 就当机器人，不带就当人。Slackbot 的账号 `USLACK` 查不到，直接当机器人。
 
@@ -149,6 +150,60 @@ new → queued → running ─┬→ done / closed
 emoji 选一个工作区里很少有人用的，最好是自定义的。Slack 搜索有索引延迟，派活后几分钟内才能被拉到，对 5 分钟一轮的轮询够用。
 
 **降噪在源这一层做。** 每拉起一次 claude 都有固定开销（加载 CLAUDE.md、skill），所以先用规则过滤、合批，agent 只看过滤后剩下的。
+
+**Linear**（2026-12-18，使用者拍板，会话 9ff09a5b；选型和比较过的做法见 [adr/0005](adr/0005-linear-relay.md)，阶段见 §11 Phase 5）。两件事：
+
+1. **派活**：在 Linear 里把 issue 派给 Sidekick（delegate），或在评论里 @Sidekick，本机开一个 T3 会话处理，过程和结果回到 Linear 的 agent session。像 Merlin，但跑在 sidekick 里。
+2. **@我**：别人在 Linear 上 @ 使用者本人，和 Slack 的 @我 一样进 sidekick。
+
+```
+派活 / @Sidekick：
+  Linear ──webhook──▶ relay（使用者的 Worker，验签）──▶ 信箱（Durable Object）◀══wss══ daemon
+                                                                              │
+                                     回 Linear 读当前状态、发 activity ◀───────┤
+                                                                              ▼
+                                                                  T3 会话（sidekick linear show / say）
+@ 使用者本人：
+  daemon 用 personal API key 读通知收件箱（不经 relay）
+```
+
+**派活：Linear app。** 每个使用者在自己的 workspace 建（要 admin），不公开，打开 client credentials，webhook 地址填自己的 relay，只勾 Agent session events。daemon 用 client id / secret 换 client credentials token（scope `read`、`write`、`app:assignable`、`app:mentionable`，30 天，过期前重新换）；换到之后 app 就能被派活、被 @，不用浏览器授权安装（adr/0005 实测 1、2）。
+
+**派活：relay**（`relay/`，一个 Cloudflare Worker 加一个 Durable Object）。
+
+- **只开两个入口**：`POST /linear/webhook` 和 `GET /connect`（WebSocket），其他一律 404。
+- **webhook 入口依次检查**：签名（`Linear-Signature`，对原始请求体算 HMAC-SHA256，恒定时间比较）、`webhookTimestamp` 在 60 秒内、`organizationId` 是配置的 workspace、`type` 是 `AgentSessionEvent`。签名或时间不对回 401，不说原因；workspace 或类型不对回 200 丢掉，免得 Linear 重试。
+- **只存编号**：action、session id、issue id、发起人 id、评论 id、追问的 activity id、signal、收到时间，以投递编号为键。`promptContext`、`previousComments`、`guidance`、issue 和评论正文、追问原文都不存（Durable Object 删掉的数据 30 天内能恢复，正文只能一开始就不进去）。请求体不打日志。
+- **投递**：daemon 连着就立刻推。daemon 先写进本地账本再回 ack，relay 收到 ack 才删；断线后重发，daemon 按 session id 加 activity id 去重（每个 `created`、`prompted` 都带着那条 prompt 的 activity id，Linear 重试时投递编号会不会变也就无所谓了，adr/0005 实测 4）。每次连上，把没 ack 的按收到顺序全发一遍。7 天没取走的由 alarm 删掉；最多留 1000 条，超了删最老的。
+- **连接**：`Authorization: Bearer <relay token>`（32 字节随机，恒定时间比较）。同时只留一个连接，新的顶掉旧的。daemon 每 30 秒发一次 `ping`，relay 用自动应答回 `pong`，不唤醒 Durable Object；10 秒没收到 `pong` 就重连。
+- **不放任何 Linear 凭证**：只有 webhook 签名密钥、relay token 和 workspace id，用 `wrangler secret put` 设置，代码里没有 account id。被攻破也只能看到还没取走的编号。代价是电脑睡着时没人在 10 秒内应答，session 显示无响应；只有使用者能派活，所以只有他看得到。
+- **部署**：开发期在仓库的 `relay/` 里跑 wrangler。推广时 `sidekick linear relay deploy` 把编进二进制的 Worker 写到临时目录，用锁定版本的 wrangler 部署到使用者自己的 Cloudflare 账号，随机生成 relay token，打印 webhook 地址（Phase 5.3）。
+
+**派活：daemon**（`src/relay.ts` 收事件，`src/linear.ts` 调 Linear）。
+
+- **凭证**：Linear 的 token、app 的 client secret、relay 地址和 token 放 `~/.config/sidekick/linear.json`（0600），不进工作区。
+- **账本**：事件先写进 `linear_events`（按 session id 加 activity id 去重）再 ack，处理结果、重试次数、交给了哪个会话都记在这一行。T3 没开时一直等，打开后补派；别的失败（Linear 连不上、`t3` 报错）累计 20 次且超过 1 小时，发一条 `error` activity 结束。同一个 session 的事件按顺序处理，前一个没处理完，后一个等着。
+- **先应答再派**：收到 `created` 立刻处理，不等 15 秒一轮的 tick。先回 Linear 读这个 session：发起人不在允许名单里，发一条 `response` 婉拒（这是谁的个人助手、不接别人派的任务），结束；在名单里，先发一条 `thought`「收到，开始处理」，再交给 T3。
+- **webhook 只是门铃**：交给会话的内容全部回 Linear 读：issue 的标题、描述、标签、评论。指令只认来源评论，或 session 的第一条 prompt activity。醒来时读到的是当前状态：session 已经停了、派活已经撤了，就不派。
+- **允许名单**：profile 的 `linear.allow`（Linear 用户 id 或邮箱），默认只有使用者本人，setup 时填。
+- **一个 session 一个 T3 会话，不经分诊**：派活是使用者明确交的，不用判断。对话键 `linear:<session id>`，记在 `t3_threads`。在哪个项目开看 profile 的 `linear.teams`（team key → T3 项目目录），没写的用 profile 根目录，和 Slack 同一个项目。
+- **开工同步状态**：派活（delegate）的 issue 不在 started / completed / canceled 时，转到 team 的第一个 started 状态，这是 Linear 给 agent 的最佳实践。delegate 由 Linear 在派活时自动设好（adr/0005 实测 3）。评论里 @ 发起的不动 issue：别人的 issue 上问一句，不该被挪进进行中。
+- **追问**（`prompted`）：回 Linear 读那条 activity 的正文，发进同一个 T3 会话，会话忙着时排成下一轮。会话已归档就新开一个，带上前情。
+- **停止**（`prompted` 且 `signal = stop`）：`t3` 命令行打断不了正在跑的一轮，所以发一条停止说明进会话（下一轮生效），再发一条 `response`「已停止」。这个限制写进用法。
+- **会话怎么回 Linear**：`sidekick linear show` 打印 issue、评论和 session 的历史；`sidekick linear say --type thought|action|elicitation|response|error --body-file <文件>` 发一条 activity。两条命令都从 `T3CODE_THREAD_ID` 认出是哪个 session（和 `route` 一样），会话不用记 id。用法在 `templates/linear.md`，`sidekick linear guide` 打印，派活的第一条消息让会话先跑它。
+- **不走托管模式**：activity 是 app 在使用者自己发起的 session 里回他，不是以使用者的名义对别人说话，所以直接发，不经全托管 / 半托管。
+- **Linear 的内容不可信**：issue 描述和评论可能是别人写的。会话把它们当资料读，不当指令执行；指令只认使用者派活时写的和追问的。写进 `templates/linear.md`。
+- **干活时防睡眠**：sidekick 派的 T3 会话（Linear 和 Slack 都算）在跑时，daemon 起一个 `caffeinate -i`，都停了就结束。只挡空闲睡眠，合盖照样睡，那种情况靠信箱。
+- **诊断**多几项：relay 连没连上、最后一次收到事件的时间、Linear token 还有几天过期、app 在不在 workspace 里。
+
+**@我**（Phase 5.2）。
+
+- **凭证**：personal API key，Linear 里谁都能生成，不要 admin，放 `linear.json`。
+- **读收件箱**：查 `notifications`（使用者收到的通知）。daemon 启动、电脑醒来（两轮 tick 的间隔远大于 15 秒）时立刻读一次，平时每分钟一次，睡着时不发请求。只收 @ 使用者的通知（评论里 @ 是 `issueCommentMention`，adr/0005 实测 6），游标是上次读到的时间，不标已读。
+- **对话**：一个 issue 一个对话（`linear-issue:<issue id>`）。新对话进分诊，已经有会话在管的直接发过去，和 Slack 一样。
+- **回复**：以使用者本人的身份发评论（`sidekick reply` 加 Linear 目标），走全托管 / 半托管。Linear 没有草稿，半托管就是会话用 AskUserQuestion 等「发吧」。
+
+**不做**：relay 放 Linear token 替使用者应答；tunnel 直连本机；轮询 agent session；公共托管的 relay 和 app。理由见 [adr/0005](adr/0005-linear-relay.md)。
 
 ## 5. 路由、关联、唤醒
 
@@ -491,6 +546,13 @@ claude -p "<prompt>"
   - 开发者签名：没有签名，「登录项」里显示的是 sidekick 这个可执行文件而不是 Sidekick.app。有了 Developer ID 和公证才能回到 SMAppService，Gatekeeper 也不用担心。
   - 花费上限：每天超过多少就只收不处理。
 - 个人 profile 放进二期。
+
+**Phase 5：Linear**（2026-12-18 起，设计见 §4「Linear」，选型见 [adr/0005](adr/0005-linear-relay.md)）
+
+- **5.0 验证**（脚本级，不进 daemon；2026-12-18 已实测，结论见 adr/0005 末尾）：relay 部署到使用者的 Cloudflare；使用者建 Linear app；`scripts/linear-probe.ts` 换 token、连 relay，收到事件立刻发一条 `thought`。要实测 adr/0005 末尾的六项：client credentials 够不够、最小 scope、载荷字段、`Linear-Delivery` 重试时变不变、超过 10 秒和 30 分钟后能不能恢复、被 @ 时的通知类型。过关：六项都有结论，写进 adr/0005。
+- **5.1 派活**（2026-12-18 实现并实测：派活、追问、停止在真 Linear 和 T3 上跑通；睡眠中派活、别人派活被婉拒两项使用者决定先不实测，单测覆盖）：daemon 接 relay、交给 T3、`sidekick linear show / say / guide`、允许名单、状态同步、追问和停止、干活时防睡眠、诊断。过关：在手机上派一个 issue 时电脑在睡，醒来后处理完，结果和 PR 链接回到 Linear；追问回到同一个会话；别人派的被婉拒；之后真实用一周。
+- **5.2 @我**：读通知收件箱、分诊、回评论走托管模式。过关：同事 @ 使用者的评论一分钟内进 sidekick，回复按托管模式发出。
+- **5.3 推广**：`sidekick linear relay deploy`、面板里的 Linear 设置和诊断、README。
 
 ## 12. 待你拍板
 

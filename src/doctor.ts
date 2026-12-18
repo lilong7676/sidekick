@@ -8,6 +8,7 @@ import { join } from "node:path";
 import type { Profile } from "./config.ts";
 import { claimedThreads, inboxWaiting } from "./desk.ts";
 import { T3_CLI, t3Status, TRIAGE_META } from "./t3.ts";
+import { LINEAR_FILE, linearApi, type LinearApi, type LinearStatus, loadLinearStore, RENEW_MS } from "./linear.ts";
 import { getMeta } from "./db.ts";
 import { isUnwritten, readPersona } from "./persona.ts";
 import { t } from "./i18n.ts";
@@ -16,7 +17,7 @@ import { lastReaction } from "./pickup.ts";
 import { shellQuote } from "./runner.ts";
 import { loadSettings, pickupEmoji } from "./settings.ts";
 import pkg from "../package.json";
-import { CLAUDE, cleanEnv, clip, COMPILED, HOME, log, RUNTIME_FILE, runProcess, SIDEKICK_ROOT, SLACKCLI, VERSION } from "./util.ts";
+import { CLAUDE, cleanEnv, clip, COMPILED, HOME, log, RUNTIME_FILE, runProcess, SELF, SIDEKICK_ROOT, SLACKCLI, VERSION } from "./util.ts";
 
 export type CheckStatus = "ok" | "warn" | "fail";
 
@@ -43,8 +44,14 @@ export interface DoctorInput {
   slack?: SlackStatus;
   /** Running inside the daemon (also before setup, when there is no Slack status yet). */
   inDaemon?: boolean;
+  /** The daemon passes its live Linear status (null: Linear off). Left out (the CLI), the running daemon is asked. */
+  linear?: LinearStatus | null;
+  /** Tests pass a fake Linear. */
+  linearApi?: LinearApi;
 }
 
+/** sidekick as this machine runs it (the app's binary, or bun with the checkout's cli.ts). */
+const selfCmd = () => SELF.map(shellQuote).join(" ");
 const inRepo = (cmd: string) => `cd ${shellQuote(SIDEKICK_ROOT ?? ".")} && ${cmd}`;
 /** Where the daemon logs before a profile is loaded, and why it crashed (one file per day). */
 export const DAEMON_LOG_DIR = join(HOME, "Library/Logs/sidekick");
@@ -393,7 +400,80 @@ function triageCheck(db: Database | null, now: number): Body {
   };
 }
 
-interface DaemonApi { ok: boolean; error?: string; slack?: SlackStatus; version?: string }
+/** Linear on: the app's credentials and token, that the app is in the workspace, and who may hand work over (linear.ts). */
+async function linearAppCheck(profile: Profile, api: LinearApi, now: number): Promise<Body> {
+  const store = loadLinearStore();
+  const set = (key: string) => `${selfCmd()} linear set ${key} < <${t("存着值的文件", "file holding the value")}>`;
+  if (!store.clientId || !store.clientSecret) {
+    return {
+      status: "fail",
+      detail: t(`${tilde(LINEAR_FILE)} 里没有 Linear app 的 client id / secret`, `${tilde(LINEAR_FILE)} has no client id / secret for the Linear app`),
+      fix: t("在 Linear 的 设置 → API → Applications 里打开你的 app（要开 client credentials），把 client id 和 secret 存进来", "Open your app under Linear Settings → API → Applications (with client credentials on) and save its client id and secret here"),
+      command: `${set("clientId")}; ${set("clientSecret")}`,
+    };
+  }
+  const me = await api.viewer();
+  const days = Math.floor((loadLinearStore().expiresAt ?? 0) - now) / 86_400_000;
+  const detail = t(
+    `app「${me.name}」在 workspace ${me.organization.name}，token 还有 ${Math.max(0, Math.floor(days))} 天（剩 ${RENEW_MS / 86_400_000} 天时自动换）`,
+    `App "${me.name}" in workspace ${me.organization.name}; token good for ${Math.max(0, Math.floor(days))} more days (renewed with ${RENEW_MS / 86_400_000} left)`,
+  );
+  if (!me.app) return { status: "fail", detail: t(`${tilde(LINEAR_FILE)} 里的 token 不是 app 的（${me.name}）`, `The token in ${tilde(LINEAR_FILE)} is not the app's (${me.name})`), fix: t("重新存 client id 和 secret", "Save the client id and secret again"), command: set("clientId") };
+  if (!profile.linear!.allow.length) {
+    return {
+      status: "warn",
+      detail: `${detail}${t("；允许名单是空的：谁派的活都会被婉拒", "; the allow list is empty: everyone's work is turned down")}`,
+      fix: t("在 profile.yaml 的 linear.allow 写上你自己的 Linear 邮箱或用户 id", "Put your own Linear email or user id under linear.allow in profile.yaml"),
+    };
+  }
+  return { status: "ok", detail };
+}
+
+/** Linear on: the daemon is connected to the relay, and what it has not handed over yet (relay.ts, linear.ts). */
+function relayCheck(status: LinearStatus | null | undefined, daemonUp: boolean, now: number): Body {
+  const store = loadLinearStore();
+  if (!store.relayUrl || !store.relayToken) {
+    return {
+      status: "fail",
+      detail: t(`${tilde(LINEAR_FILE)} 里没有 relay 的地址或 token`, `${tilde(LINEAR_FILE)} has no relay address or token`),
+      fix: t("部署 relay（仓库的 relay/ 目录）后，把 Worker 地址和 relay token 存进来，再重启 daemon", "Once the relay is deployed (relay/ in the repo), save the Worker's address and the relay token here, then restart the daemon"),
+      command: `${selfCmd()} linear set relayUrl < <${t("文件", "file")}>; ${selfCmd()} linear set relayToken < <${t("文件", "file")}>`,
+    };
+  }
+  if (!daemonUp) return { status: "warn", detail: t("daemon 没在运行，看不了", "The daemon is not running, so it cannot be seen") };
+  if (!status?.relay) return { status: "warn", detail: t("daemon 没连 relay（改了 linear.json 之后没重启？）", "The daemon is not connected to the relay (linear.json changed since it started?)"), fix: t("重启 daemon", "Restart the daemon") };
+  const r = status.relay;
+  const last = r.lastEventAt ? t(`，最后一次收到事件 ${clock(r.lastEventAt)}`, `, last event at ${clock(r.lastEventAt)}`) : "";
+  const waiting = status.waiting ? t(`；${status.waiting} 个事件还没交出去${status.failure ? `：${status.failure}` : ""}`, `; ${status.waiting} event(s) not handed over yet${status.failure ? `: ${status.failure}` : ""}`) : "";
+  if (r.state === "connected") return { status: waiting ? "warn" : "ok", detail: t(`已连上（${minutes(now - r.since)}）${last}${waiting}`, `Connected (${minutes(now - r.since)})${last}${waiting}`) };
+  const down = t(`没连上 ${minutes(now - r.since)}：${r.error ?? r.state}${last}${waiting}`, `Not connected for ${minutes(now - r.since)}: ${r.error ?? r.state}${last}${waiting}`);
+  return {
+    status: now - r.since > 5 * 60_000 ? "fail" : "warn",
+    detail: down,
+    fix: t(
+      "派来的活都在 relay 里存着，连上后补收。一直连不上就看 relay token 和地址对不对，以及有没有另一个 sidekick 在连（会互相顶掉）",
+      "Work sent meanwhile waits in the relay and comes once connected. If it never connects, check the relay token and address, and whether another sidekick is connected (they replace each other)",
+    ),
+  };
+}
+
+/** Linear on: the projects linear.teams names are T3 Code projects. */
+async function linearProjectsCheck(profile: Profile): Promise<Body> {
+  const bad: string[] = [];
+  for (const [team, dir] of Object.entries(profile.linear!.teams)) {
+    const r = await t3Status(dir);
+    if (r === "down") return { status: "warn", detail: t("T3 Code 没在运行，看不了", "T3 Code is not running, so it cannot be seen") };
+    if (r !== "ok") bad.push(`${team} → ${tilde(dir)}`);
+  }
+  if (!bad.length) return { status: "ok", detail: t(`${Object.keys(profile.linear!.teams).length} 个 team 各有 T3 项目`, `${Object.keys(profile.linear!.teams).length} team(s) each have a T3 project`) };
+  return {
+    status: "fail",
+    detail: t(`这些不是 T3 Code 的项目，开不了会话：${bad.join("、")}`, `Not T3 Code projects, so no thread can start there: ${bad.join(", ")}`),
+    fix: t("在 T3 Code 里把这些目录加成项目，或者改 profile.yaml 的 linear.teams", "Add these directories as projects in T3 Code, or change linear.teams in profile.yaml"),
+  };
+}
+
+interface DaemonApi { ok: boolean; error?: string; slack?: SlackStatus; version?: string; linear?: LinearStatus | null }
 
 /** From the CLI: ask the running daemon for its live state (and whether it answers at all). */
 async function askDaemon(): Promise<DaemonApi> {
@@ -404,8 +484,8 @@ async function askDaemon(): Promise<DaemonApi> {
       signal: AbortSignal.timeout(5_000),
     });
     if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
-    const state = (await res.json()) as { slack?: SlackStatus | null; version?: string };
-    return { ok: true, slack: state.slack ?? undefined, version: state.version };
+    const state = (await res.json()) as { slack?: SlackStatus | null; version?: string; linear?: LinearStatus | null };
+    return { ok: true, slack: state.slack ?? undefined, version: state.version, linear: state.linear ?? null };
   } catch (e) {
     return { ok: false, error: clip(String((e as Error).message ?? e), 160) };
   }
@@ -413,7 +493,7 @@ async function askDaemon(): Promise<DaemonApi> {
 
 export async function runDoctor(input: DoctorInput): Promise<DoctorReport> {
   const inDaemon = input.inDaemon ?? input.slack !== undefined;
-  const api: DaemonApi = inDaemon ? { ok: true, slack: input.slack, version: VERSION } : await askDaemon();
+  const api: DaemonApi = inDaemon ? { ok: true, slack: input.slack, version: VERSION, linear: input.linear } : await askDaemon();
   const settings = loadSettings();
   const slackOn = input.profile?.slack.enabled ?? false;
   const now = Date.now();
@@ -435,10 +515,15 @@ export async function runDoctor(input: DoctorInput): Promise<DoctorReport> {
       ? [check("reaction", t("确认要回时点的表情", "Reaction when answering"), () => reactionCheck(input.db, pickupEmoji(settings, input.profile!.slack.pickupReaction)!))]
       : []),
     ...(input.profile && settings.handler === "desktop" ? [check("desk", t("Claude 桌面 app 接 Slack", "Slack in the Claude desktop app"), () => deskCheck(input.db, now))] : []),
-    ...(input.profile && settings.handler === "t3"
+    ...(input.profile && (settings.handler === "t3" || input.profile.linear)
+      ? [check("t3", settings.handler === "t3" ? t("T3 Code 接 Slack", "Slack in T3 Code") : t("T3 Code 接 Linear", "Linear in T3 Code"), () => t3Check(input.profile!))]
+      : []),
+    ...(input.profile && settings.handler === "t3" ? [check("triage", t("T3 的 Slack 分诊", "Slack triage in T3"), () => triageCheck(input.db, now))] : []),
+    ...(input.profile?.linear
       ? [
-          check("t3", t("T3 Code 接 Slack", "Slack in T3 Code"), () => t3Check(input.profile!)),
-          check("triage", t("T3 的 Slack 分诊", "Slack triage in T3"), () => triageCheck(input.db, now)),
+          check("linear-app", t("Linear app", "Linear app"), () => linearAppCheck(input.profile!, input.linearApi ?? linearApi(), now)),
+          check("relay", t("Linear 信箱（relay）", "Linear mailbox (relay)"), () => relayCheck(api.linear, api.ok, now)),
+          ...(Object.keys(input.profile.linear.teams).length ? [check("linear-projects", t("Linear team 的 T3 项目", "T3 projects for Linear teams"), () => linearProjectsCheck(input.profile!))] : []),
         ]
       : []),
   ]);

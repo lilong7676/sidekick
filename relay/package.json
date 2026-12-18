@@ -1,0 +1,16 @@
+{
+  "name": "sidekick-relay",
+  "private": true,
+  "type": "module",
+  "description": "The public door for Linear's webhooks: verifies them, keeps only ids, and hands them to the sidekick daemon over a WebSocket",
+  "license": "MIT",
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261216.1",
+    "typescript": "7.0.2",
+    "wrangler": "4.176.0"
+  }
+}

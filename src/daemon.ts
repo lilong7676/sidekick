@@ -20,7 +20,9 @@ import { effectiveMode, loadSettings, pickupEmoji, timetableSwitch, uiLang } fro
 import { cachedMe, collectSlack, collectWatched, dmSelf, keepSocketMessage, myFirstMessageSince, myMessagesSince } from "./slack.ts";
 import { settleProposals } from "./proposals.ts";
 import { claimOf, type DeskStatus, INBOX_STALE_MS, inboxBacklog, inboxHeld, strandedInbox, WATCH_POLL_MS, WATCH_SAFETY_MS, watchedThreads } from "./desk.ts";
-import { dispatchT3, releaseT3Claims } from "./t3.ts";
+import { dispatchT3, KeepAwake, releaseT3Claims, sidekickThreadsRunning } from "./t3.ts";
+import { keepBell, linearApi, type LinearStatus, loadLinearStore, processLinear, waitingEvents } from "./linear.ts";
+import { Relay } from "./relay.ts";
 import { inboxSkip, intakeSlack } from "./intake.ts";
 import { startTaskRun } from "./handle.ts";
 import { reactPickedUp } from "./pickup.ts";
@@ -189,9 +191,72 @@ export async function runDaemon(profiles: Profile[], opts: DaemonOptions = {}): 
     nextCollectAt: slackOn(first.profile) && first.lastAttempt ? first.lastAttempt + pollMinutes(first.profile) * 60_000 : null,
   });
 
+  // Linear (plan §4「Linear」): the relay pushes agent session events. Each is kept in the ledger and acked,
+  // then handed over at once (linear.ts); what could not go is tried again each tick. One pass at a time.
+  const linearProfile = first.profile.linear;
+  const linearStore = linearProfile ? loadLinearStore() : {};
+  const linear = linearApi();
+  let linearFailure: string | null = null;
+  let linearToldAt = 0;
+  let linearRunning: Promise<void> | null = null;
+  let linearAgain = false;
+  const linearPass = (): Promise<void> => {
+    if (!linearProfile) return Promise.resolve();
+    if (linearRunning) {
+      linearAgain = true;
+      return linearRunning;
+    }
+    linearRunning = (async () => {
+      try {
+        do {
+          linearAgain = false;
+          const r = await processLinear(first.db, { api: linear, root: first.profile.root, allow: linearProfile.allow, teams: linearProfile.teams });
+          for (const d of r.done) log(`linear: ${d.action} ${d.session} → ${d.outcome}${d.thread ? ` (${d.thread})` : ""}`);
+          const failure = r.failed ? (r.failed.down ? "T3 Code is not running" : r.failed.error) : null;
+          if (failure !== linearFailure) log(failure ? `linear: handing over stopped: ${failure}` : "linear: handing over works again");
+          linearFailure = failure;
+          if (r.failed && Date.now() - r.failed.waitingSince >= INBOX_STALE_MS && Date.now() - linearToldAt > 3600_000) {
+            linearToldAt = Date.now();
+            notifyLocal(
+              t("sidekick：Linear 派活在等 T3 Code", "sidekick: Linear work is waiting for T3 Code"),
+              r.failed.down
+                ? t("T3 Code 没在运行，Linear 派来的任务先攒着。打开 T3 Code 后会自动交过去。", "T3 Code is not running, so work from Linear is kept for now. It goes out on its own once T3 Code is open.")
+                : t(`Linear 派活没交出去：${r.failed.error}。面板 → 设置 → 诊断 看怎么修。`, `Work from Linear did not go out: ${r.failed.error}. See how to fix it in the panel → Settings → Diagnostics.`),
+            );
+          }
+        } while (linearAgain);
+      } catch (e) {
+        log(`linear: pass failed: ${String((e as Error).stack ?? e).slice(0, 400)}`);
+      } finally {
+        linearRunning = null;
+      }
+    })();
+    return linearRunning;
+  };
+  const relay = linearProfile && linearStore.relayUrl && linearStore.relayToken
+    ? new Relay({
+        url: linearStore.relayUrl,
+        token: linearStore.relayToken,
+        log,
+        onBell: (bell) => {
+          if (!keepBell(first.db, bell)) return;
+          log(`linear: ${bell.action}${bell.signal ? ` (${bell.signal})` : ""} for session ${bell.sessionId}`);
+          void linearPass();
+        },
+      })
+    : null;
+  if (linearProfile && !relay) log("linear: linear.json names no relay (relayUrl, relayToken), so nothing comes from Linear");
+  relay?.start();
+  const linearStatus = (): LinearStatus | null => linearProfile
+    ? { relay: relay?.view() ?? null, waiting: waitingEvents(first.db), failure: linearFailure }
+    : null;
+  // While a thread sidekick handed work to is running, the Mac does not idle-sleep (t3.ts KeepAwake).
+  const awake = new KeepAwake();
+  let awakeCheckedAt = 0;
+
   // Diagnosis: shortly after start, every 6 h, soon after a collect fails, and from the panel.
   const doctor = new AutoDoctor(
-    () => runDoctor({ profile: first.profile, db: first.db, slack: slackStatus() }),
+    () => runDoctor({ profile: first.profile, db: first.db, slack: slackStatus(), linear: linearStatus() }),
     (bad) => notifyLocal(
       t("sidekick 诊断发现问题", "sidekick diagnostics found a problem"),
       t(
@@ -219,6 +284,7 @@ export async function runDaemon(profiles: Profile[], opts: DaemonOptions = {}): 
     slack: slackStatus,
     desk: deskStatus,
     update: () => update,
+    linear: linearStatus,
     doctor,
     onSettingsChanged: () => { setLang(uiLang()); applyRealtime(); wake?.(); },
     realtimeRetry: () => realtime.retryNow(),
@@ -230,6 +296,8 @@ export async function runDaemon(profiles: Profile[], opts: DaemonOptions = {}): 
   const shutdown = () => {
     realtime.stop();
     trials.stop();
+    relay?.stop();
+    awake.set(false);
     for (const s of states) {
       for (const [taskId, h] of s.running) {
         h.cancel();
@@ -284,6 +352,15 @@ export async function runDaemon(profiles: Profile[], opts: DaemonOptions = {}): 
     }
     applyRealtime();
     doctor.tick();
+    void linearPass();
+    const t3Work = (loadSettings().handler === "t3" && slackOn(first.profile)) || Boolean(linearProfile);
+    if (!t3Work) awake.set(false);
+    else if (Date.now() - awakeCheckedAt >= 60_000) {
+      awakeCheckedAt = Date.now();
+      sidekickThreadsRunning(first.db, [first.profile.root, ...Object.values(linearProfile?.teams ?? {})])
+        .then((on) => { if (awake.set(on)) log(on ? "awake: a thread sidekick handed work to is running; the Mac stays awake" : "awake: no thread of sidekick's is running; the Mac may sleep"); })
+        .catch((e) => log(`awake: ${String(e).slice(0, 200)}`));
+    }
     for (const s of states) {
       const { profile, db, running } = s;
       try {

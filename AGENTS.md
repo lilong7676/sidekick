@@ -39,7 +39,9 @@ src/
   setup.ts          首次设置 / 换工作区：没有 profile 的文件夹按模板建好
   intake.ts         Slack 消息 → 任务（同一对话合并）；跳过规则、收尾话、下班时间只收不处理
   desk.ts           交给 Claude 桌面 app：sidekick wait 的认领、心跳、交付（handler: desktop 时的 inbox，以及会话认领的 thread）
-  t3.ts             交给 T3 Code：每轮用 t3 thread start / send 把对话派给 T3 的会话（handler: t3），记下对话去了哪个会话
+  t3.ts             交给 T3 Code：每轮用 t3 thread start / send 把对话派给 T3 的会话（handler: t3），记下对话去了哪个会话；sidekick 派的会话在跑时防睡眠
+  linear.ts         Linear 派活：app token、读 session、发 activity，事件进账本 linear_events 后交给 T3 会话（一个 session 一个会话，不经分诊）
+  relay.ts          连 relay 的 WebSocket：收事件、记进账本后 ack、心跳和睡醒重连
   proposals.ts      会话经 sidekick reply 交的回复：记下草稿和类型，一天后和我实际发的那条比对出结局，供按类型放权
   handle.ts         处理一个任务：prompt、启动参数、跑完后的状态
   facts.ts          运行前查好、写进 prompt 的事实：发信人在哪些用户组、消息里 PR 的状态
@@ -55,18 +57,23 @@ src/
 web/                管理界面（Preact，Bun 打包，由 daemon 提供）
 templates/          profile.yaml、slack.md（处理 Slack 的通用流程）、me.md（分身）；首次设置时拷进工作区，不写任何公司信息
                     desk.md、t3.md：Claude 桌面 app / T3 Code 的会话怎么接 Slack，sidekick desk-guide 按宿主打印
+                    linear.md：Linear 派活开的 T3 会话怎么处理，sidekick linear guide 打印
 app/                Swift 菜单栏 app，也是唯一的安装方式：make install 把编译好的 daemon 和 slackcli 一起装进 Sidekick.app（make zip 打发布包），
                     app 把 daemon 装成 ~/Library/LaunchAgents 下的 LaunchAgent（DaemonService.swift）；
                     图标源文件是 Resources/AppIcon.svg，改完跑 make icon 重新生成 AppIcon.icns，两个都提交
 test/               bun test
 bin/slackcli        锁定版本的 slackcli 入口；daemon 和每次 agent 运行的 PATH 里排第一
 scripts/install.sh  一行安装 / 升级：curl 下载最新 Release、校验、替换 /Applications/Sidekick.app
+scripts/linear-probe.ts  Linear Phase 5.0 的验证脚本（换 token、连 relay、发 activity、读通知），不进 app
+relay/              Linear webhook 的公网入口：Cloudflare Worker + Durable Object，每个使用者部署到自己的账号（plan.md §4「Linear」、adr/0005）。
+                    自带 package.json，在 relay/ 里 bun install、bun run typecheck；纯逻辑在 src/linear.ts，测试在 test/relay.test.ts
 docs/images/        README 截图，用假数据拍的，不能出现公司信息和本机路径
 .github/workflows/release.yml   推 v* tag 构建并发 Release
 ```
 
 - **slackcli 只用锁定的那一份**：依赖写在 `package.json` 里，锁到具体 commit。要升级，就改 commit 后重新 `bun install`，再跑 `bun src/cli.ts doctor` 确认 `listen` 还在。不要依赖机器上全局装的 slackcli。
 - **调用 slackcli 和其他命令一律用异步进程**（`slack.ts` 的 `slack()`、`util.ts` 的 `runProcess()`）。不要用 `execFileSync`：一次 Slack 调用可能要几秒，Slack 慢时要等到 90 秒超时，同步调用会把整个 daemon 卡住。
+- **安装和配置的说明写在 `docs/setup.md`**：写给同事的 agent 照着做，README 和 `sidekick --help` 都指向它。改了安装步骤、配置文件、命令、要使用者手动做的事，同一个提交里改它。
 - **新的故障点要配一条诊断**：加了依赖（命令、权限、登录、外部服务）就在 `doctor.ts` 里加一项检查，写清修法，能用命令修的给出命令。同事装好后靠它自助排查。
 
 - **daemon 只由 Sidekick.app 托管**：app 启动时写 `~/Library/LaunchAgents/local.sidekick.daemon.plist`（指向 app 里的 daemon）并用 `launchctl bootstrap` 加载；升级后 `launchctl kickstart -k` 就换上新二进制。改完代码用 `cd app && make install && make run` 验证。**不要改回 SMAppService**：它把 daemon 钉在后台项目管理记下的代码要求上，ad-hoc 签名时就是二进制哈希，升级后 launchd 拒绝新二进制，重新注册也不一定救得回来（plan.md Phase 4）。判断「升级了」靠比较 daemon 二进制的修改时间（daemon 启动时写进 `runtime.json` 的 `binaryMtime`），不比先后：Release 包里的时间是 CI 构建的时间，可能早于本机 daemon 的启动。app 自己的日志在 `~/Library/Logs/sidekick/app.log`。

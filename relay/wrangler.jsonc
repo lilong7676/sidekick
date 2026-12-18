@@ -1,0 +1,16 @@
+// Deploys to the Cloudflare account wrangler is logged in to. No account id, route or secret here:
+// secrets go in with `wrangler secret put` (LINEAR_WEBHOOK_SECRET, LINEAR_ORGANIZATION_ID, RELAY_TOKEN).
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "sidekick-relay",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  // Workers Logs would keep request metadata; the relay logs nothing and needs no history.
+  "observability": { "enabled": false },
+  "durable_objects": {
+    "bindings": [{ "name": "INBOX", "class_name": "Inbox" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Inbox"] }]
+}

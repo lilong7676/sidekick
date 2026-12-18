@@ -34,8 +34,11 @@
 - **处理前过滤，不花钱**：可以不处理某些人、某些频道；下班时间只收不处理。
 - **交还给你**：草稿不满意？「在 Claude 里继续」在 Claude 桌面 app 或终端的 Claude Code 里打开这个任务的会话，查过的东西都在。任务详情、通知上都有这个按钮；你在 Slack 里删掉草稿时也会问你一句。
 - **数据在本机**：任务账本、分身、设置都只在你的 Mac 上。
+- **Linear（可选）**：把 issue 派给你自己的 Linear app，或者在评论里 @ 它，由 [T3 Code](https://t3.codes) 里的会话处理，进展和结果回到 Linear。要在你自己的 Cloudflare 账号里部署一个小 relay，见 [docs/setup.md](docs/setup.md#7-linear-optional)。
 
 ## 安装
+
+**交给你的 agent 装。** [docs/setup.md](docs/setup.md) 是写给 AI agent 照着做的，从安装到 Linear 都有。对它说：「读 https://github.com/lilong7676/sidekick/blob/main/docs/setup.md ，帮我装好并配置 sidekick，需要我做的步骤叫我。」
 
 前提：
 - Apple 芯片的 Mac，macOS 13 起；

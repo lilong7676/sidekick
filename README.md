@@ -35,8 +35,11 @@ a DM to you, or a message that @-mentions you (read in Slack or not)
 - **Rules before the agent runs, at no cost.** Skip certain people or channels; outside working hours, take messages in but work on them later.
 - **Hand over to yourself.** Not happy with a draft? "Continue in Claude" opens the task's session, with everything it looked up, in the Claude desktop app or Claude Code in Terminal. It is on the task, on its notifications, and offered when you delete a draft in Slack.
 - **Local.** The task ledger, your persona and your settings stay on your Mac.
+- **Linear, optionally.** Delegate an issue to your own Linear app, or @-mention it, and a thread in [T3 Code](https://t3.codes) works on it, with progress and the result back in Linear. It takes a small relay in your own Cloudflare account; see [docs/setup.md](docs/setup.md#7-linear-optional).
 
 ## Install
+
+**Let your agent do it.** [docs/setup.md](docs/setup.md) is written for an AI agent to follow, from install to Linear. Tell yours: "Read https://github.com/lilong7676/sidekick/blob/main/docs/setup.md and set up sidekick for me. Ask me whenever a step needs me."
 
 Requirements: a Mac with Apple silicon (macOS 13 or later), [Claude Code](https://code.claude.com) installed and signed in (`~/.local/bin/claude`), and Google Chrome (or Edge, or Brave) for signing in to Slack. You need neither Bun nor this repository: the daemon and slackcli are compiled into Sidekick.app.
 

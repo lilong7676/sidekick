@@ -120,6 +120,44 @@ export interface FeedbackRow {
   by_thread: string | null;
 }
 
+/**
+ * A Linear agent session event the relay delivered (linear.ts): kept here before it is acked, so the
+ * relay may drop it, and handled from here (at once, and again each tick until it is done).
+ */
+export interface LinearEventRow {
+  id: number;
+  /** "<session id>:<activity id>" (adr/0005 实测 4): a redelivery, whatever its delivery id, is the same row. */
+  dedupe_key: string;
+  /** The relay's id for it (Linear-Delivery), which the ack names. */
+  bell_id: string;
+  /** "created" or "prompted". */
+  action: string;
+  session_id: string;
+  /** The prompt activity: the delegation, the @mention, a follow-up, or a stop. */
+  activity_id: string | null;
+  activity_user_id: string | null;
+  /** "stop" when I stopped the session in Linear. */
+  signal: string | null;
+  issue_id: string | null;
+  creator_id: string | null;
+  comment_id: string | null;
+  /** When the relay got it from Linear. */
+  received_at: number;
+  kept_at: number;
+  /** When sidekick first answered it in Linear (a thought, or a refusal), so a retry does not answer twice. */
+  answered_at: number | null;
+  done_at: number | null;
+  /** What became of it: started, sent, stopped, refused, ignored, skipped, failed. */
+  outcome: string | null;
+  /** The T3 thread it went to. */
+  thread_id: string | null;
+  tries: number;
+  /** When its tries started failing (linear.ts GIVE_UP_MS). */
+  failing_since: number | null;
+  /** Why the last try did not finish. */
+  error: string | null;
+}
+
 export interface TaskRow {
   id: string;
   source: string;
@@ -327,6 +365,31 @@ export function openDb(stateDir: string): Database {
       settled_at   INTEGER
     );
     CREATE INDEX IF NOT EXISTS idx_proposals_open ON proposals(settled_at, created_at);
+
+    CREATE TABLE IF NOT EXISTS linear_events (
+      id               INTEGER PRIMARY KEY AUTOINCREMENT,
+      dedupe_key       TEXT NOT NULL UNIQUE,
+      bell_id          TEXT NOT NULL,
+      action           TEXT NOT NULL,
+      session_id       TEXT NOT NULL,
+      activity_id      TEXT,
+      activity_user_id TEXT,
+      signal           TEXT,
+      issue_id         TEXT,
+      creator_id       TEXT,
+      comment_id       TEXT,
+      received_at      INTEGER NOT NULL,
+      kept_at          INTEGER NOT NULL,
+      answered_at      INTEGER,
+      done_at          INTEGER,
+      outcome          TEXT,
+      thread_id        TEXT,
+      tries            INTEGER NOT NULL DEFAULT 0,
+      failing_since    INTEGER,
+      error            TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_linear_events_open ON linear_events(done_at, id);
+    CREATE INDEX IF NOT EXISTS idx_linear_events_session ON linear_events(session_id, id);
   `);
   const eventColumns = (db.prepare("PRAGMA table_info(events)").all() as Array<{ name: string }>).map((c) => c.name);
   if (!eventColumns.includes("delivered_at")) db.exec("ALTER TABLE events ADD COLUMN delivered_at INTEGER");

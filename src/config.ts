@@ -82,6 +82,16 @@ const ProfileSchema = z.object({
     /** DM myself on Slack for approvals, interrupts and failures. Only ever to my own DM. */
     slackSelfDm: z.boolean().default(false),
   }),
+  /**
+   * Linear (plan §4「Linear」): an issue delegated to my Linear app, or a comment @-mentioning it, goes to
+   * a thread in T3 Code. Left out, Linear is off. The credentials are not here but in linear.ts LINEAR_FILE.
+   */
+  linear: z.object({
+    /** Who may hand sidekick work: Linear user ids or emails. Anyone else is turned down in Linear. */
+    allow: z.array(z.string().trim().min(1)).default([]),
+    /** Team key → the T3 Code project (its directory) the team's issues start threads in. Not listed: the workspace. */
+    teams: z.record(z.string().regex(/^[A-Z0-9_]+$/, "a Linear team key such as ENG"), z.string().min(1)).default({}),
+  }).optional(),
 });
 
 export type Profile = z.infer<typeof ProfileSchema> & { name: string; root: string; stateDir: string };
@@ -102,7 +112,11 @@ export function loadProfile(name: string, root: string): Profile {
   for (const rel of [parsed.data.agent.skill, parsed.data.manual.skill].filter(Boolean)) {
     if (!existsSync(join(root, rel as string))) throw new Error(`profile ${name}: ${rel} does not exist under ${root}`);
   }
-  return { ...parsed.data, name, root, stateDir: join(root, ".state/sidekick") };
+  const linear = parsed.data.linear && {
+    ...parsed.data.linear,
+    teams: Object.fromEntries(Object.entries(parsed.data.linear.teams).map(([key, dir]) => [key, expandHome(dir)])),
+  };
+  return { ...parsed.data, linear, name, root, stateDir: join(root, ".state/sidekick") };
 }
 
 export function pickProfile(profiles: Profile[], name?: string): Profile {
