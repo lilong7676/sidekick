@@ -80,6 +80,40 @@ export async function threadStates(exec: T3Exec, roots: string[]): Promise<Map<s
   return any ? out : null;
 }
 
+/**
+ * threadStates kept for a while: each refresh is a `t3` run per project (about half a second of CPU), and
+ * the panel and the menu bar ask often. `fresh` waits for a refresh when the copy is over 8 seconds old (the
+ * inbox's list, polled while the panel is open); `now` never waits, it answers from the last copy and
+ * refreshes behind it once that is over 30 seconds old (the badge, which the menu bar polls every 5 seconds
+ * all day). Both are null while nothing went to T3 lately (`worthAsking`).
+ */
+export function threadStateCache(o: { exec: T3Exec; roots: () => string[]; worthAsking: () => boolean; clock?: () => number }) {
+  const clock = o.clock ?? Date.now;
+  let at = -Infinity;
+  let copy: Map<string, ThreadState> | null = null;
+  let pending: Promise<void> | null = null;
+  // A failed run keeps the last copy; the next ask tries again.
+  const refresh = () => (pending ??= threadStates(o.exec, o.roots())
+    .then((s) => { copy = s; at = clock(); }, () => {})
+    .finally(() => { pending = null; }));
+  const older = (ms: number) => clock() - at > ms;
+  return {
+    async fresh(): Promise<Map<string, ThreadState> | null> {
+      if (!o.worthAsking()) return null;
+      if (older(8_000)) await refresh();
+      return copy;
+    },
+    now(): Map<string, ThreadState> | null {
+      if (!o.worthAsking()) return null;
+      if (older(30_000)) void refresh();
+      return copy;
+    },
+  };
+}
+
+/** Handed-off conversations whose T3 thread waits for my answer: they count toward what needs me. */
+export const waitingForMe = (items: Handoff[]): number => items.filter((h) => h.state === "waiting").length;
+
 function stateOf(states: Map<string, ThreadState> | null, thread: string): HandoffState {
   if (!states) return "unknown";
   const th = states.get(thread);

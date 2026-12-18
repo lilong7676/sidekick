@@ -225,7 +225,8 @@ export function Inbox({ state, tick, seg, setSeg, onOpen, onPersona, onLinear, o
 
   const c = state?.counts ?? {};
   const handedIn = (s: Seg) => handed.filter((h) => s === "all" || SEG_OF[h.state] === s);
-  const attention = (state?.attention ?? 0) + handedIn("attention").length;
+  // The daemon counts the T3 threads waiting for me in too (server.ts summary), as the badges do.
+  const attention = state?.attention ?? 0;
   const active = (c.queued ?? 0) + (c.running ?? 0) + (c.paused ?? 0) + handedIn("active").length;
   const segBtn = (id: Seg, label: string, count?: number, soft?: boolean) => (
     <button class={seg === id ? "on" : ""} onClick={() => setSeg(id)}>{label}{count ? <span class={`cnt ${soft ? "soft" : ""}`}>{count}</span> : null}</button>

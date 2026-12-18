@@ -3,8 +3,10 @@ import { mkdtempSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb } from "../src/db.ts";
-import { handoffs, t3Link, threadStates, type ThreadState } from "../src/handoffs.ts";
+import { handoffs, t3Link, threadStateCache, threadStates, waitingForMe, type ThreadState } from "../src/handoffs.ts";
 import { linearAccess, linearOn, linearView, loadLinearStore, saveLinearStore, setCredential, setLinearAccess } from "../src/linear.ts";
+import type { Profile } from "../src/config.ts";
+import { startServer } from "../src/server.ts";
 import type { T3Exec } from "../src/t3.ts";
 
 const NOW = Date.parse("2026-12-18T08:00:00Z");
@@ -103,6 +105,77 @@ describe("handoffs", () => {
     const list = handoffs(db, states({ t9: { status: "running" } }), NOW);
     expect(list).toHaveLength(1);
     expect(list[0]).toMatchObject({ source: "linear", key: "linear:s1", state: "running", who: "Mia", where: "APP-42", text: "Settings page is slow", sourceLink: "https://linear.app/acme/issue/APP-42", messages: 1 });
+  });
+});
+
+describe("threadStateCache", () => {
+  const listing = (waiting: boolean): T3Exec => async () => ({ code: 0, stdout: JSON.stringify([{ threadId: "t1", status: "idle", waitingForInput: waiting }]), stderr: "" });
+
+  test("now() answers from the last copy and refreshes behind it; fresh() waits", async () => {
+    let clock = 0;
+    let runs = 0;
+    let waiting = false;
+    const cache = threadStateCache({ exec: async (a) => { runs += 1; return listing(waiting)(a); }, roots: () => ["/ws"], worthAsking: () => true, clock: () => clock });
+    expect(cache.now()).toBeNull();
+    expect(cache.now()).toBeNull();
+    expect(runs).toBe(1);
+    await Bun.sleep(0);
+    expect(cache.now()?.get("t1")?.waiting).toBe(false);
+    waiting = true;
+    clock = 20_000;
+    expect(cache.now()?.get("t1")?.waiting).toBe(false);
+    expect(runs).toBe(1);
+    expect((await cache.fresh())?.get("t1")?.waiting).toBe(true);
+    expect(runs).toBe(2);
+    clock = 25_000;
+    await cache.fresh();
+    expect(runs).toBe(2);
+  });
+
+  test("nothing went to T3: nothing asked; a failed run keeps the last copy", async () => {
+    let worth = false;
+    let fail = false;
+    let clock = 0;
+    let runs = 0;
+    const cache = threadStateCache({ exec: async (a) => { runs += 1; if (fail) throw new Error("spawn failed"); return listing(true)(a); }, roots: () => ["/ws"], worthAsking: () => worth, clock: () => clock });
+    expect(await cache.fresh()).toBeNull();
+    expect(runs).toBe(0);
+    worth = true;
+    expect((await cache.fresh())?.get("t1")?.waiting).toBe(true);
+    fail = true;
+    clock = 60_000;
+    expect((await cache.fresh())?.get("t1")?.waiting).toBe(true);
+    expect(runs).toBe(2);
+  });
+});
+
+describe("what needs me counts T3 threads waiting for my answer", () => {
+  test("waitingForMe", () => {
+    const db = freshDb();
+    event(db, { kind: "dm", channel: "D1", who: "Ann", t3: "t1" });
+    event(db, { kind: "dm", channel: "D2", who: "Ben", t3: "t2" });
+    expect(waitingForMe(handoffs(db, states({ t1: { waiting: true }, t2: { status: "running" } }), NOW))).toBe(1);
+    expect(waitingForMe(handoffs(db, null, NOW))).toBe(0);
+  });
+
+  test("/api/state: the badge and the inbox count it, as soon as T3 has been asked", async () => {
+    const dir = tmp();
+    const db = openDb(dir);
+    event(db, { kind: "dm", channel: "D1", who: "Ann", t3: "t1", at: Date.now() });
+    thread(db, "dm:D1", "t1", Date.now());
+    const profile = { name: "test", root: dir, stateDir: dir, agent: { model: "m" }, slack: { pollMinutes: 5 }, notify: { macos: true, slackSelfDm: false }, persona: [] } as unknown as Profile;
+    const srv = startServer({
+      profile, db, port: 0, runtimeFile: join(dir, "runtime.json"), settingsFile: join(dir, "settings.json"), linearFile: join(dir, "linear.json"),
+      t3: async () => ({ code: 0, stdout: JSON.stringify([{ threadId: "t1", status: "idle", waitingForInput: true }]), stderr: "" }),
+    });
+    try {
+      const state = async () => (await (await fetch(`http://127.0.0.1:${srv.port}/api/state`, { headers: { Authorization: `Bearer ${srv.token}` } })).json()) as { attention: number };
+      expect((await state()).attention).toBe(0);
+      await Bun.sleep(20);
+      expect((await state()).attention).toBe(1);
+    } finally {
+      srv.stop();
+    }
   });
 });
 

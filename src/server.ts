@@ -17,7 +17,7 @@ import type { AutoDoctor, DoctorReport } from "./doctor.ts";
 import { MAX_PERSONA_CHARS, PERSONA_TEMPLATE, PersonaConflict, readPersona, refinePrompt, writePersona } from "./persona.ts";
 import type { SlackStatus } from "./realtime.ts";
 import { CREDENTIALS, isCredential, LINEAR_FILE, linearAccess, linearApi, type LinearApi, linearOn, type LinearStatus, type LinearStore, linearView, loadLinearStore, setCredential, setLinearAccess } from "./linear.ts";
-import { handoffs, handoffThreads, threadStates, type ThreadState } from "./handoffs.ts";
+import { handoffs, handoffThreads, threadStateCache, waitingForMe } from "./handoffs.ts";
 import { t3Exec, type T3Exec } from "./t3.ts";
 import { trialSamples, type Trials } from "./trial.ts";
 import { addManualTask, cancel, clearFinished, continueInClaude, deleteTask, mute, processNow, unmute, slackPeople, fingerprint, handback, listTasks, parseLogLine, pendingApprovals, readRunLog, recentlyDeletedDrafts, stateSummary, takeover, taskDetail, type TaskFilter } from "./queries.ts";
@@ -282,22 +282,21 @@ export function startServer(deps: ServerDeps): Served {
       status: deps.linear?.() ?? null,
     };
   };
-  // T3's thread list costs a `t3` run per project: kept a few seconds, the panel asks on every change.
-  let statesAt = 0;
-  let statesCache: Map<string, ThreadState> | null = null;
-  const states = async () => {
-    if (!handoffThreads(db).length) return null;
-    if (Date.now() - statesAt > 8_000) {
-      statesCache = await threadStates(deps.t3 ?? t3Exec, [profile.root, ...Object.values(linearAccess(loadLinearStore(linearFile)).teams)]);
-      statesAt = Date.now();
-    }
-    return statesCache;
+  const t3States = threadStateCache({
+    exec: deps.t3 ?? t3Exec,
+    roots: () => [profile.root, ...Object.values(linearAccess(loadLinearStore(linearFile)).teams)],
+    worthAsking: () => handoffThreads(db).length > 0,
+  });
+  // What needs me: the ledger's, and the T3 threads waiting for my answer (the inbox lists both).
+  const summary = () => {
+    const s = stateSummary(db);
+    return { ...s, attention: s.attention + waitingForMe(handoffs(db, t3States.now())) };
   };
   const live = () => ({ slack: deps.slack?.() ?? null, desk: deps.desk?.() ?? null, linear: deps.linear?.() ?? null, doctor: doctorSummary(deps.doctor?.report()), update: deps.update?.() ?? null, installCommand: INSTALL_COMMAND });
   return launch(deps, (authed) => ({
     "/": index,
     "/api/state": {
-      GET: authed(() => json({ profile: profile.name, version: VERSION, lang: lang(), notifyMacos: loadSettings(deps.settingsFile).notifyMacos ?? profile.notify.macos, ...stateSummary(db), draftsDeleted: recentlyDeletedDrafts(db), ...live() })),
+      GET: authed(() => json({ profile: profile.name, version: VERSION, lang: lang(), notifyMacos: loadSettings(deps.settingsFile).notifyMacos ?? profile.notify.macos, ...summary(), draftsDeleted: recentlyDeletedDrafts(db), ...live() })),
     },
     "/api/tasks": {
       GET: authed((req) => {
@@ -336,7 +335,7 @@ export function startServer(deps: ServerDeps): Served {
     "/api/finished-tasks": { DELETE: authed(async () => json({ deleted: await clearFinished(db) })) },
     "/api/handoffs": {
       GET: authed(async () => {
-        const st = await states();
+        const st = await t3States.fresh();
         return json({ items: handoffs(db, st), t3: st ? "ok" : handoffThreads(db).length ? "down" : "idle" });
       }),
     },
@@ -491,10 +490,11 @@ export function startServer(deps: ServerDeps): Served {
         let last = "";
         return stream((send) => {
           const extra = live();
-          const fp = `${fingerprint(db)}:${JSON.stringify(extra)}`;
+          const now = summary();
+          const fp = `${fingerprint(db)}:${now.attention}:${JSON.stringify(extra)}`;
           if (fp !== last) {
             last = fp;
-            send("changed", { ...stateSummary(db), ...extra });
+            send("changed", { ...now, ...extra });
           }
         }, 1000);
       }),
