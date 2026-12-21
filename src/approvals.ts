@@ -39,20 +39,25 @@ const realSender = (db: Database): Sender => ({
 });
 
 /**
- * The line above a reply sidekick sends for me, so whoever reads it knows an assistant drafted it, and
- * whether I looked at it first. English whatever the reply's language (decided 2026-11-17).
+ * The default line above a reply sidekick sends for me, so whoever reads it knows an assistant drafted it,
+ * and whether I looked at it first: "drafted" I approved, "auto-reply" I have not seen. English whatever
+ * the reply's language (decided 2026-11-17); cut to two words each on 2026-12-21, the longer lines read as
+ * noise above short replies, and "by me" says nothing on a message from my own account. Settings can
+ * replace either (signApproved / signAuto).
  */
-export const SIGN_APPROVED = ":speaking_head_in_silhouette: Drafted by sidekick · approved by me";
-export const SIGN_AUTO = ":speaking_head_in_silhouette: Auto-reply by sidekick · not yet reviewed by me";
+export const SIGN_APPROVED = "✍️ AI-drafted";
+export const SIGN_AUTO = "🤖 AI auto-reply";
 const SECTION_MAX = 3000; // Slack's limit for one section's text
 
 /**
  * A signed reply: the signature as a context block (small grey text), then the reply. A draft I approved
  * goes as Slack holds it (`draft`, rich_text), since its text is a preview without link URLs; any other
- * reply is mrkdwn text, in sections.
+ * reply is mrkdwn text, in sections. The signature is text I typed in settings: escaped, so a `<!channel>`
+ * in it stays text.
  */
-export function replyBlocks(text: string, auto: boolean, draft?: unknown[]): unknown[] {
-  const sign = { type: "context", elements: [{ type: "mrkdwn", text: auto ? SIGN_AUTO : SIGN_APPROVED }] };
+export function replyBlocks(text: string, signature: string, draft?: unknown[]): unknown[] {
+  const escaped = signature.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const sign = { type: "context", elements: [{ type: "mrkdwn", text: escaped }] };
   if (draft?.length) return [sign, ...draft];
   const sections: string[] = [];
   let rest = text;
@@ -103,7 +108,7 @@ export async function processDecisions(
   isRunning: (taskId: string) => boolean,
   sender: Sender = realSender(db),
   onSent?: (approval: ApprovalRow, text: string) => void | Promise<void>,
-  opts: { sign?: boolean } = {},
+  opts: { sign?: boolean; signApproved?: string; signAuto?: string } = {},
 ): Promise<number> {
   const rows = db.prepare("SELECT * FROM approvals WHERE status IN ('approved','denied') AND result IS NULL ORDER BY decided_at").all() as ApprovalRow[];
   let n = 0;
@@ -149,7 +154,8 @@ export async function processDecisions(
           if (opts.sign) {
             // A draft cannot carry the signature: it goes, and the reply is posted signed.
             if (payload.draftId && !gone) await sender.deleteDraft(payload.draftId);
-            await sender.sendMessage(payload.channel, payload.threadTs ?? null, body, replyBlocks(body, unseen(a.decision_note), draft));
+            const signature = unseen(a.decision_note) ? opts.signAuto ?? SIGN_AUTO : opts.signApproved ?? SIGN_APPROVED;
+            await sender.sendMessage(payload.channel, payload.threadTs ?? null, body, replyBlocks(body, signature, draft));
           } else if (payload.draftId && !gone && !edited) await sender.sendDraft(payload.draftId);
           else {
             if (payload.draftId && !gone) await sender.deleteDraft(payload.draftId);

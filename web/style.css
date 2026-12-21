@@ -303,6 +303,7 @@ select.tchip.add { padding-right: 24px; background-image: none; border-radius: 9
 .slackmsg .sig { color: var(--faint); font-size: 11px; }
 .emoji-field { display: inline-flex; align-items: center; gap: 2px; }
 input.emoji { width: 90px; padding: 3px 7px; font-size: 12px; }
+input.sign-in { width: 230px; padding: 3px 7px; font-size: 12px; }
 
 /* ---------- connections ---------- */
 .conn-hd { display: flex; align-items: center; gap: 10px; padding: 12px 12px 10px; width: 100%; border: none; background: none; text-align: left; }

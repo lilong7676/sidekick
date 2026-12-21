@@ -9,7 +9,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, openSync, readSync, closeSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import index from "../web/index.html";
-import { decide } from "./approvals.ts";
+import { decide, SIGN_APPROVED, SIGN_AUTO } from "./approvals.ts";
 import type { Profile } from "./config.ts";
 import type { RunRow } from "./db.ts";
 import type { DeskStatus } from "./desk.ts";
@@ -53,11 +53,13 @@ function settingsView(profile: Profile, file?: string) {
     workHours: s.workHours,
     autoFull: s.autoFull,
     signReplies: s.signReplies,
+    signApproved: s.signApproved ?? null,
+    signAuto: s.signAuto ?? null,
     pickupReaction: pickupEmoji(s, profile.slack.pickupReaction),
     language: s.language,
     notifyMacos: s.notifyMacos ?? profile.notify.macos,
     notifySlackDm: s.notifySlackDm ?? profile.notify.slackSelfDm,
-    defaults: { model: profile.agent.model, effort: profile.agent.effort ?? null, pollMinutes: profile.slack.pollMinutes, pickupReaction: profile.slack.pickupReaction },
+    defaults: { model: profile.agent.model, effort: profile.agent.effort ?? null, pollMinutes: profile.slack.pollMinutes, pickupReaction: profile.slack.pickupReaction, signApproved: SIGN_APPROVED, signAuto: SIGN_AUTO },
     models: MODELS,
     efforts: EFFORTS,
   };
@@ -384,6 +386,8 @@ export function startServer(deps: ServerDeps): Served {
           workHours: b.workHours,
           autoFull: b.autoFull,
           signReplies: b.signReplies,
+          signApproved: b.signApproved === undefined ? undefined : nullable(b.signApproved, "signApproved") ?? null,
+          signAuto: b.signAuto === undefined ? undefined : nullable(b.signAuto, "signAuto") ?? null,
           pickupReaction: b.pickupReaction === undefined || b.pickupReaction === null || b.pickupReaction === false ? b.pickupReaction : str(b.pickupReaction, "pickupReaction", 100),
           language: b.language === undefined ? undefined : str(b.language, "language", 10),
           notifyMacos: b.notifyMacos,

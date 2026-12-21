@@ -21,6 +21,12 @@ export const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 
 const MergeHours = z.number().min(0).max(720).nullable();
 
+export const SIGNATURE_MAX = 80;
+/** One line of plain text above a reply; Slack shortcodes like :robot_face: still turn into emoji. */
+const Signature = z.string().trim().min(1)
+  .max(SIGNATURE_MAX, { error: () => t(`署名最多 ${SIGNATURE_MAX} 个字`, `A signature is at most ${SIGNATURE_MAX} characters`) })
+  .regex(/^[^\r\n]+$/, { error: () => t("署名只能写一行", "A signature is a single line") });
+
 const SettingsSchema = z.object({
   /** semi: every Slack reply waits for my approval. full: replies go out on their own (on leave / on call). */
   mode: z.enum(["semi", "full"]).default("semi"),
@@ -81,6 +87,9 @@ const SettingsSchema = z.object({
   }).nullable().default(null),
   /** Put a signature line above replies sidekick sends (approvals.ts replyBlocks). */
   signReplies: z.boolean().default(true),
+  /** My own wording of that line, for replies I approved and for full auto ones (unset: SIGN_APPROVED / SIGN_AUTO). */
+  signApproved: Signature.optional(),
+  signAuto: Signature.optional(),
   /**
    * Override the profile's slack.pickupReaction (pickup.ts): an emoji name, or false for none
    * (unset: the profile decides). See pickupEmoji.
@@ -149,7 +158,7 @@ export interface SettingsPatch {
   mode?: unknown; model?: unknown; effort?: unknown; realtime?: unknown; pollMinutes?: unknown;
   threadMergeHours?: unknown; dmMergeHours?: unknown; continueIn?: unknown; handler?: unknown;
   notifyMacos?: unknown; notifySlackDm?: unknown;
-  skipUsers?: unknown; skipChannels?: unknown; workHours?: unknown; autoFull?: unknown; signReplies?: unknown;
+  skipUsers?: unknown; skipChannels?: unknown; workHours?: unknown; autoFull?: unknown; signReplies?: unknown; signApproved?: unknown; signAuto?: unknown;
   language?: unknown; pickupReaction?: unknown;
 }
 
@@ -171,9 +180,10 @@ export function updateSettings(patch: SettingsPatch, file = SETTINGS_FILE): Sett
   for (const k of ["skipUsers", "skipChannels", "workHours", "autoFull"] as const) {
     if (patch[k] !== undefined) next[k] = patch[k];
   }
+  const trim = (v: unknown) => (typeof v === "string" ? v.trim() : v); // blank is back to the default
   // Typed as :emoji: it still means the name.
   const emoji = typeof patch.pickupReaction === "string" ? patch.pickupReaction.trim().replace(/^:|:$/g, "") : patch.pickupReaction;
-  for (const [k, v] of [["model", patch.model], ["effort", patch.effort], ["pollMinutes", patch.pollMinutes], ["notifyMacos", patch.notifyMacos], ["notifySlackDm", patch.notifySlackDm], ["pickupReaction", emoji]] as const) {
+  for (const [k, v] of [["model", patch.model], ["effort", patch.effort], ["pollMinutes", patch.pollMinutes], ["notifyMacos", patch.notifyMacos], ["notifySlackDm", patch.notifySlackDm], ["pickupReaction", emoji], ["signApproved", trim(patch.signApproved)], ["signAuto", trim(patch.signAuto)]] as const) {
     if (v === null || v === "") delete next[k];
     else if (v !== undefined) next[k] = v;
   }

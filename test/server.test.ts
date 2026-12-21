@@ -119,6 +119,18 @@ describe("slack status, settings, diagnosis", () => {
     expect((await view({ pickupReaction: null })).pickupReaction).toBe("eyes");
   });
 
+  test("the signature lines can be reworded, and blank goes back to the default", async () => {
+    type View = { signApproved: string | null; signAuto: string | null; defaults: { signApproved: string; signAuto: string } };
+    const view = async (body: unknown) => (await (await send("PUT", "/api/settings", body)).json()) as View;
+    expect(await view({ signAuto: "  :robot_face: 自动回复  " })).toMatchObject({ signApproved: null, signAuto: ":robot_face: 自动回复", defaults: { signApproved: "✍️ AI-drafted", signAuto: "🤖 AI auto-reply" } });
+    expect((await send("PUT", "/api/settings", { signApproved: "two\nlines" })).status).toBe(400);
+    expect((await send("PUT", "/api/settings", { signApproved: "x".repeat(81) })).status).toBe(400);
+    expect((await send("PUT", "/api/settings", { signApproved: 1 })).status).toBe(400);
+    expect((await view({ signAuto: "" })).signAuto).toBeNull();
+    expect((await view({ signApproved: "Drafted with AI" })).signApproved).toBe("Drafted with AI");
+    expect((await view({ signApproved: null })).signApproved).toBeNull();
+  });
+
   test("how long a conversation keeps its task: thread no limit and DM 2 h by default, both settable", async () => {
     expect(await (await send("GET", "/api/settings")).json()).toMatchObject({ threadMergeHours: null, dmMergeHours: 2 });
     expect(await (await send("PUT", "/api/settings", { threadMergeHours: 24, dmMergeHours: null })).json()).toMatchObject({ threadMergeHours: 24, dmMergeHours: null });

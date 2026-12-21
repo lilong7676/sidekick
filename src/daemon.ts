@@ -489,7 +489,7 @@ export async function runDaemon(profiles: Profile[], opts: DaemonOptions = {}): 
         await processDecisions(db, (id) => running.has(id), undefined, async (a, text) => {
           // Full mode said something on my behalf: always tell me what, so I can follow up.
           if (a.decision_note === AUTO_NOTE) await notifyAutoSent(db, a, text, { macos: settings.notifyMacos ?? profile.notify.macos, slack: !opts.noSlack });
-        }, { sign: settings.signReplies });
+        }, { sign: settings.signReplies, signApproved: settings.signApproved, signAuto: settings.signAuto });
         const free = profile.agent.concurrency - running.size;
         if (free > 0) {
           // Off-hours Slack work waits for its not_before (intake.ts); everything else runs in turn.

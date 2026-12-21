@@ -202,12 +202,23 @@ describe("signed replies", () => {
 
   test("a long reply is split into sections under Slack's limit, at line breaks", () => {
     const line = "x".repeat(1999);
-    const blocks = replyBlocks([line, line, line].join("\n"), false) as Array<{ type: string; text?: { text: string } }>;
+    const blocks = replyBlocks([line, line, line].join("\n"), SIGN_APPROVED) as Array<{ type: string; text?: { text: string } }>;
     expect(blocks[0].type).toBe("context");
     const sections = blocks.slice(1).map((b) => b.text!.text);
     expect(sections.every((t) => t.length <= 3000)).toBe(true);
     expect(sections.join("\n")).toBe([line, line, line].join("\n"));
-    expect(SIGN_APPROVED.startsWith(":speaking_head_in_silhouette:")).toBe(true);
+    expect(SIGN_APPROVED).toBe("✍️ AI-drafted");
+    expect(SIGN_AUTO).toBe("🤖 AI auto-reply");
+  });
+
+  test("my own wording replaces the default signature, as plain text", async () => {
+    const opts = { sign: true, signApproved: "Drafted by AI <!channel> & me", signAuto: ":robot_face: auto" };
+    const a = fakeSender();
+    await processDecisions(await approved(), () => false, a.sender, undefined, opts);
+    expect(a.log.at(-1)).toBe("send D1 null 收到 [Drafted by AI &lt;!channel&gt; &amp; me]");
+    const b = fakeSender();
+    await processDecisions(await approved(AUTO_NOTE), () => false, b.sender, undefined, opts);
+    expect(b.log.at(-1)).toBe("send D1 null 收到 [:robot_face: auto]");
   });
 });
 

@@ -16,10 +16,10 @@ export interface SettingsView {
   notifyMacos: boolean; notifySlackDm: boolean;
   skipUsers: string[]; skipChannels: string[]; workHours: { start: number; end: number; weekends: boolean } | null;
   autoFull: { windows: Array<{ start: number; end: number }>; weekends: boolean } | null;
-  signReplies: boolean;
+  signReplies: boolean; signApproved: string | null; signAuto: string | null;
   pickupReaction: string | null;
   language: LangSetting;
-  defaults: { model: string; effort: string | null; pollMinutes: number; pickupReaction: string | null }; models: string[]; efforts: string[]; restartNeeded?: boolean;
+  defaults: { model: string; effort: string | null; pollMinutes: number; pickupReaction: string | null; signApproved: string; signAuto: string }; models: string[]; efforts: string[]; restartNeeded?: boolean;
 }
 
 /** settings.json through the daemon; a change's feedback is kept by group. */
@@ -122,6 +122,19 @@ function EmojiField({ value, busy, onSave }: { value: string; busy: boolean; onS
   );
 }
 
+/** A signature line, saved when the field is left or Enter pressed; blank (or the default typed out) is the default. */
+function SignField({ value, fallback, busy, onSave }: { value: string | null; fallback: string; busy: boolean; onSave: (v: string | null) => Promise<boolean> }) {
+  const [v, setV] = useState(value ?? "");
+  useEffect(() => setV(value ?? ""), [value]);
+  const commit = async () => {
+    const typed = v.trim();
+    const next = !typed || typed === fallback ? null : typed;
+    if (next === value) return setV(value ?? "");
+    if (!(await onSave(next))) setV(value ?? "");
+  };
+  return <input class="sign-in" value={v} placeholder={fallback} maxLength={80} disabled={busy} spellcheck={false} onInput={(e) => setV((e.target as HTMLInputElement).value)} onChange={commit} />;
+}
+
 type Ctx = ReturnType<typeof useSettings> & { s: SettingsView };
 
 function Replies({ s, busy, save, noteFor, state }: Ctx & { state: State | null }) {
@@ -173,10 +186,20 @@ function Replies({ s, busy, save, noteFor, state }: Ctx & { state: State | null 
         )}
       </Group>
       <Group note={noteFor("sign")}>
-        <Row label={t("回复带署名行", "Signature line")} hint={t("让对方知道这是 sidekick 起草的", "Tells people sidekick drafted it")} more={t("你批准的是「🗣️ Drafted by sidekick · approved by me」，全托管自动发出的是「🗣️ Auto-reply by sidekick · not yet reviewed by me」。你在 Slack 里自己把草稿发出去的不带。", "Approved replies get “🗣️ Drafted by sidekick · approved by me”, full auto ones “🗣️ Auto-reply by sidekick · not yet reviewed by me”. Drafts you send yourself in Slack get none.")}>
+        <Row label={t("回复带署名行", "Signature line")} hint={t("让对方知道这是 sidekick 起草的", "Tells people sidekick drafted it")} more={t("你批准的和全托管自动发出的各用一行，下面可以改，留空就用默认的。写 :robot_face: 这类表情代码，Slack 里会显示成表情。你在 Slack 里自己把草稿发出去的不带。", "One line for replies you approved and one for full auto ones; edit them below, or leave blank for the default. Emoji codes like :robot_face: show as emoji in Slack. Drafts you send yourself in Slack get none.")}>
           <Switch on={s.signReplies} disabled={busy} onChange={(on) => save("sign", { signReplies: on }, on ? t("之后的回复会带署名行。", "Replies now carry the signature line.") : t("之后的回复不带署名行。", "Replies now have no signature line."))} />
         </Row>
-        {s.signReplies && <div class="slackmsg"><div class="sig">🗣️ Drafted by sidekick · approved by me</div>{t("好的，我看一下。", "Sure, let me take a look.")}</div>}
+        {s.signReplies && (
+          <>
+            <Row label={t("你批准的", "Approved by you")}>
+              <SignField value={s.signApproved} fallback={s.defaults.signApproved} busy={busy} onSave={(v) => save("sign", { signApproved: v }, v ? t("署名已保存。", "Signature saved.") : t("已改回默认署名。", "Back to the default signature."))} />
+            </Row>
+            <Row label={t("全托管自动发的", "Sent in full auto")}>
+              <SignField value={s.signAuto} fallback={s.defaults.signAuto} busy={busy} onSave={(v) => save("sign", { signAuto: v }, v ? t("署名已保存。", "Signature saved.") : t("已改回默认署名。", "Back to the default signature."))} />
+            </Row>
+            <div class="slackmsg"><div class="sig">{s.signApproved ?? s.defaults.signApproved}</div>{t("好的，我看一下。", "Sure, let me take a look.")}</div>
+          </>
+        )}
         <Row label={t("确认要回时点表情", "Reaction when answering")} hint={t("以你的名义点，「谢谢」「好的」这类不点", "From you; none on a “thanks” or an “ok”")} more={t("会话确认要回一条消息时（桌面 app 或 T3 Code 的会话跑 sidekick ack），或 sidekick 开始处理私信你、@你的消息时点，让对方知道在处理了。判断不用回的不点；一个对话只点一个。", "When a session decides to answer (a desktop app or T3 Code session runs sidekick ack), or sidekick starts on a DM or @-mention, so the sender knows. Nothing on what needs no answer; one per conversation.")}>
           {s.pickupReaction !== null && <EmojiField value={s.pickupReaction} busy={busy} onSave={(emoji) => save("sign", { pickupReaction: emoji }, t(`之后要回的消息会点 :${emoji}:。`, `Messages to be answered get :${emoji}:.`))} />}
           <Switch on={s.pickupReaction !== null} disabled={busy} onChange={(on) => {

@@ -75,7 +75,7 @@ const help = () => t(`sidekick — 本机的 agent 调度器
   sidekick claim --thread <链接> [--thread <链接> …] [--all-replies]   T3 Code 的会话认领这些 thread（设置 → 谁来处理 Slack 选 T3 Code 时）：之后它们的私信、@你和回你的话，由 sidekick 作为新的一轮发到这个会话
   sidekick release --thread <链接>     放开 thread：之后的消息回到 inbox 或 sidekick
   sidekick reply --permalink <链接> --text-file <文件> [--commits <替你承诺了什么>] [--todo <要你本人做的事>] [--alt-file <没发的候选> …]   桌面会话交回复，回到那条消息的 thread（私信主界面用 --recipient-id <私信 id>）：全托管时由 daemon 发出（带署名，私信你一份，附上承诺、待办和没发的候选），退出 0；半托管不发，退出 2，照常起草等你确认
-  sidekick reply --approved --draft-id <草稿 id>   你在桌面会话里批准了草稿：由 daemon 发出，带「approved by me」署名（关了署名就原样发草稿），不看托管模式
+  sidekick reply --approved --draft-id <草稿 id>   你在桌面会话里批准了草稿：由 daemon 发出，带署名（关了署名就原样发草稿），不看托管模式
   sidekick ack --permalink <链接>      桌面或 T3 的会话确认要回这条消息：daemon 以你的名义给它点表情（设置 → 回复方式 → 确认要回时点表情），让对方知道在处理了；不回的不点
   sidekick desk-guide [--triage]       Claude 桌面 app 的会话怎么用上面这几条命令（工作区的 skill slack-desk 让会话先跑它）；在 T3 Code 的会话里跑，打印 T3 的用法；--triage 打印 T3 分诊会话的用法
   sidekick route --conversation <key> (--to <会话 id> --reason <证据> | --new --reason <理由> | --skip --reason <理由>)   T3 的 Slack 分诊会话交结论：转给已有会话、新开会话，或不用回
@@ -112,7 +112,7 @@ const help = () => t(`sidekick — 本机的 agent 调度器
   sidekick claim --thread <link> [--thread <link> …] [--all-replies]   A T3 Code thread claims these threads (when Settings → Who handles Slack is T3 Code): from then on sidekick sends their DMs, @-mentions and replies to you to that thread as a new turn
   sidekick release --thread <link>     Let go of a thread: its messages go back to the inbox or sidekick
   sidekick reply --permalink <link> --text-file <file> [--commits <what it promises for you>] [--todo <what is on you>] [--alt-file <a candidate not sent> …]   A desktop session hands over a reply, in that message's thread (a DM's main view: --recipient-id <DM id>): in Full auto the daemon sends it (signed, with a copy DMed to you that names the promise, your to-do and the candidates not sent), exit 0; in Approve first nothing is sent, exit 2, and the session drafts it for you as before
-  sidekick reply --approved --draft-id <draft id>   You approved the draft in the desktop session: the daemon sends it, signed "approved by me" (the draft as is when signing is off), whatever the mode
+  sidekick reply --approved --draft-id <draft id>   You approved the draft in the desktop session: the daemon sends it signed (the draft as is when signing is off), whatever the mode
   sidekick ack --permalink <link>      A desktop or T3 session will answer this message: the daemon reacts to it as you (Settings → Replies → Reaction when it will answer), so the writer knows it is being handled; nothing is put on what goes unanswered
   sidekick desk-guide [--triage]       How a Claude desktop app session uses the commands above (the workspace's skill slack-desk has the session run it first); run in a T3 Code thread, the T3 how-to; --triage, the T3 triage thread's
   sidekick route --conversation <key> (--to <thread id> --reason <evidence> | --new --reason <why> | --skip --reason <why>)   The Slack triage thread in T3 decides: hand to an open thread, start a new one, or no answer needed

@@ -439,7 +439,7 @@ describe("a desktop session's reply in full mode", () => {
     const db = freshDb();
     const id = deskReply(db, { channel: "C1", threadTs: "100.000001", about: null }, "fixed", Date.now(), { approved: true, draftId: "Dr1", blocks: [] });
     expect("blocks" in JSON.parse((db.prepare("SELECT payload FROM approvals WHERE id = ?").get(id) as { payload: string }).payload)).toBe(false);
-    expect(replyBlocks("fixed", false, [])).toEqual([
+    expect(replyBlocks("fixed", SIGN_APPROVED, [])).toEqual([
       { type: "context", elements: [{ type: "mrkdwn", text: SIGN_APPROVED }] },
       { type: "section", text: { type: "mrkdwn", text: "fixed" } },
     ]);

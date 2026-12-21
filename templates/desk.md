@@ -152,7 +152,7 @@ inbox 预先开好、等着派活的子会话，标题是 `Slack 待命`。
 
    - `--permalink` 起草的是 thread 回复。私信里对方没开 thread、使用者在主界面接过话（比如先回了「稍等」）的，改用 `--recipient-id <channel id>` 起草到主界面。
    - 草稿也会出现在 Slack 的输入框里。停在草稿的（交给 Sidekick 退出 2 或 1，或使用者说先起草），收尾时用 `wrap_up` 问「发吧？」，按钮是「发吧」和「先不发」。挑中的候选不问，直接发（见上面）。
-   - 使用者说发，或挑中了候选：交给 Sidekick 发，带「Drafted by sidekick · approved by me」署名（面板里关了署名就原样发），不看托管模式：
+   - 使用者说发，或挑中了候选：交给 Sidekick 发，带署名（面板里关了署名就原样发），不看托管模式：
 
      ```bash
      {{sidekick}} reply --approved --draft-id <draft id>

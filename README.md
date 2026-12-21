@@ -30,7 +30,7 @@ a DM to you, or a message that @-mentions you (read in Slack or not)
 
 - **Approvals first.** By default every reply waits for you. Full auto mode sends replies on its own, for when you're on leave or at lunch. It can switch on by schedule, and every auto-sent reply is copied to you.
 - **Your persona.** Tell it who you are, what you own, how you talk, and what it must never promise for you. Don't want to write it by hand? Copy a prompt and let your own Claude Code interview you and write it from the replies you've corrected.
-- **Signed replies.** A grey line above each reply it sends says an assistant drafted it, and whether you had approved it.
+- **Signed replies.** A grey line above each reply it sends says an assistant drafted it, and whether you had approved it. You can reword it in settings.
 - **One conversation, one task.** Follow-ups in a thread or a DM join the same task and resume the same Claude session, with a single approval card per conversation.
 - **Rules before the agent runs, at no cost.** Skip certain people or channels; outside working hours, take messages in but work on them later.
 - **Hand over to yourself.** Not happy with a draft? "Continue in Claude" opens the task's session, with everything it looked up, in the Claude desktop app or Claude Code in Terminal. It is on the task, on its notifications, and offered when you delete a draft in Slack.
@@ -84,7 +84,7 @@ Connections has a card for each place work comes from or goes to: Slack (sign-in
 In Settings you can:
 
 - switch the interface language: follow the system, 中文 or English (Language);
-- turn full auto on a schedule, e.g. 12:00–13:30 on weekdays, or turn the signature line off (Replies);
+- turn full auto on a schedule, e.g. 12:00–13:30 on weekdays, or reword or turn off the signature line (Replies);
 - set which messages to skip, the working hours, and how long a conversation keeps its task: a thread with no time limit and a DM for 2 hours by default (Which messages);
 - set which notifications you get: macOS notifications, and a Slack DM to yourself that reaches your phone (Notifications);
 - choose where "Continue in Claude" opens: the Claude desktop app or Terminal (Continue in Claude).
