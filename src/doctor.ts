@@ -375,27 +375,26 @@ async function t3Check(profile: Profile): Promise<Body> {
   return { status: "fail", detail: t(`t3 出错：${r.error}`, `t3 failed: ${r.error}`) };
 }
 
-/** handler t3: today's triage thread, what it decided in the last day, and whether it kept anyone waiting (t3.ts). */
-function triageCheck(db: Database | null, now: number): Body {
+/** handler t3: the triage thread, what it decided in the last day, and whether it kept anyone waiting (t3.ts). */
+export function triageCheck(db: Database | null, now: number): Body {
   if (!db) return { status: "ok", detail: t("账本打不开，看不了", "The ledger did not open") };
   let id: string | null = null;
   try {
     id = (JSON.parse(getMeta(db, TRIAGE_META) ?? "null") as { id?: string } | null)?.id ?? null;
   } catch { /* none yet */ }
-  if (!id) return { status: "ok", detail: t("还没开：第一个新对话来时自动开", "Not started yet: it starts with the first new conversation") };
   const n = Object.fromEntries((db.prepare("SELECT COALESCE(decision, 'waiting') d, COUNT(*) n FROM t3_triage WHERE sent_at > ? GROUP BY 1").all(now - 24 * 3600_000) as Array<{ d: string; n: number }>).map((r) => [r.d, r.n]));
   const c = (k: string) => n[k] ?? 0;
   const detail = t(
-    `分诊会话 ${id}。24 小时内：转给已有会话 ${c("to")} 个，新开 ${c("new")} 个，不用回 ${c("skip")} 个，超时 ${c("timeout")} 个，在等结论 ${c("waiting")} 个`,
-    `Triage thread ${id}. Last 24 h: ${c("to")} to open threads, ${c("new")} new, ${c("skip")} no answer, ${c("timeout")} timed out, ${c("waiting")} waiting`,
+    `${id ? `分诊会话 ${id}` : "现在没有分诊会话，下一个新对话来时自动开"}。24 小时内：转给已有会话 ${c("to")} 个，新开 ${c("new")} 个，不用回 ${c("skip")} 个，超时 ${c("timeout")} 个，在等结论 ${c("waiting")} 个`,
+    `${id ? `Triage thread ${id}` : "No triage thread now: the next new conversation starts one"}. Last 24 h: ${c("to")} to open threads, ${c("new")} new, ${c("skip")} no answer, ${c("timeout")} timed out, ${c("waiting")} waiting`,
   );
   if (!c("timeout")) return { status: "ok", detail };
   return {
     status: "warn",
     detail,
     fix: t(
-      "看分诊会话是不是停在等回答或者出错了。超时的对话已经照常新开了会话，没丢",
-      "See whether the triage thread is waiting for an answer or failed. Conversations that timed out got a thread of their own as before; nothing is lost",
+      "超时的对话已经照常新开了会话，没丢；超时的分诊会话不再用，下一个新对话会开新的。想知道原因，就看旧的那个是不是停在等回答或者出错了",
+      "Conversations that timed out got a thread of their own as before; nothing is lost. The triage thread that timed out is no longer used: the next new conversation starts another. To see why, check whether the old one is waiting for an answer or failed",
     ),
   };
 }

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getMeta, openDb, setMeta, type EventRow, type FeedbackRow, type T3ThreadRow, type T3TriageRow, type WaiterRow } from "../src/db.ts";
 import { claim, CLAIM_TTL_MS, claimOf, INBOX, threadKey } from "../src/desk.ts";
+import { triageCheck } from "../src/doctor.ts";
 import { VERSION } from "../src/util.ts";
 import { claimForT3, conversationKey, dispatchT3, feedback, LIVE_MS, type MyMessages, releaseT3Claims, renewT3Claims, route, T3_HOLD_MS, T3_PID, TRIAGE_META, TRIAGE_MODEL, TRIAGE_TIMEOUT_MS, type T3Exec, type T3Options } from "../src/t3.ts";
 
@@ -71,7 +72,7 @@ function fakeT3() {
 }
 
 describe("new conversations go to the triage thread", () => {
-  test("the first one of the day starts the triage thread, which gets the conversation and is told who it is", async () => {
+  test("the first one starts the triage thread, which gets the conversation and is told who it is", async () => {
     const db = freshDb();
     const now = Date.now();
     const t3 = fakeT3();
@@ -79,9 +80,8 @@ describe("new conversations go to the triage thread", () => {
     const r = await dispatchT3(db, t3.opts(now));
     expect(r).toEqual({ sent: 0, started: 0, triaged: 1, answered: 0, routed: [], failed: null });
     const start = t3.calls.find((c) => c.args[1] === "start")!;
-    const day = new Date(now);
-    expect(start.args).toEqual(["thread", "start", "--title", `Slack 分诊 ${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}`, ...TRIAGE_MODEL, "/ws", "-"]);
-    expect(start.input).toStartWith("你是 Sidekick 的 Slack 分诊会话（");
+    expect(start.args).toEqual(["thread", "start", "--title", "Slack 分诊", ...TRIAGE_MODEL, "/ws", "-"]);
+    expect(start.input).toStartWith("你是 Sidekick 的 Slack 分诊会话：");
     expect(start.input).toContain("desk-guide --triage");
     expect(start.input).toContain("## 对话 thread:C1:100.000001");
     expect(start.input).toContain('"text":"<@UME> can you check the deploy?"');
@@ -103,15 +103,17 @@ describe("new conversations go to the triage thread", () => {
     expect(JSON.parse(getMeta(db, TRIAGE_META)!)).toMatchObject({ id: "mcp:t1" });
   });
 
-  test("later ones that day go to the same triage thread as a new turn", async () => {
+  test("later ones go to the same triage thread as a new turn, days later too", async () => {
     const db = freshDb();
     const now = Date.now();
     const t3 = fakeT3();
     event(db, now, { ts: "100.000001" });
     await dispatchT3(db, t3.opts(now));
-    event(db, now, { ts: "200.000001", channel: "C2" });
+    await t3.decideAll(db, now, { decision: "skip", reason: "x" });
+    const later = now + 9 * 24 * HOUR;
+    event(db, later, { ts: "200.000001", channel: "C2" });
     t3.calls.length = 0;
-    expect((await dispatchT3(db, t3.opts(now))).triaged).toBe(1);
+    expect((await dispatchT3(db, t3.opts(later))).triaged).toBe(1);
     const send = t3.calls.find((c) => c.args[1] === "send")!;
     expect(send.args[2]).toBe("mcp:t1");
     expect(send.input).toStartWith("Sidekick 分诊：又来了 1 个新对话。");
@@ -119,35 +121,46 @@ describe("new conversations go to the triage thread", () => {
     expect(triageRows(db).map((r) => r.triage_thread)).toEqual(["mcp:t1", "mcp:t1"]);
   });
 
-  test("a new day, or the triage thread archived, starts a new triage thread; the old one still decides what it got", async () => {
-    const db = freshDb();
-    const t0 = new Date(2026, 11, 17, 23, 58).getTime();
-    const t3 = fakeT3();
-    event(db, t0, { ts: "100.000001" });
-    await dispatchT3(db, t3.opts(t0));
-    const t1 = t0 + 3 * 60_000; // past midnight
-    event(db, t1, { ts: "200.000001", channel: "C2" });
-    await dispatchT3(db, t3.opts(t1));
-    expect(t3.titles.get("mcp:t2")).toBe("Slack 分诊 12-18");
-    expect(route(db, threadKey("C1", "100.000001"), "mcp:t1", { decision: "new" }, t1)).toBe("noted");
-    t3.archived.add("mcp:t2");
-    event(db, t1, { ts: "300.000001", channel: "C3" });
-    await dispatchT3(db, t3.opts(t1));
-    expect(triageRows(db).map((r) => r.triage_thread)).toEqual(["mcp:t1", "mcp:t2", "mcp:t4"]); // mcp:t3 is C1's new thread
-  });
-
-  test("a new sidekick version starts a new triage thread the same day: an open one read the old how-to", async () => {
+  test("the triage thread archived: the next new conversation starts another; the old one still decides what it got", async () => {
     const db = freshDb();
     const now = Date.now();
     const t3 = fakeT3();
     event(db, now, { ts: "100.000001" });
     await dispatchT3(db, t3.opts(now));
-    expect(JSON.parse(getMeta(db, TRIAGE_META)!)).toMatchObject({ id: "mcp:t1", version: VERSION });
-    setMeta(db, TRIAGE_META, JSON.stringify({ ...JSON.parse(getMeta(db, TRIAGE_META)!), version: "0.0.1" }));
+    t3.archived.add("mcp:t1");
     event(db, now, { ts: "200.000001", channel: "C2" });
     await dispatchT3(db, t3.opts(now));
     expect(triageRows(db).map((r) => r.triage_thread)).toEqual(["mcp:t1", "mcp:t2"]);
-    expect(t3.calls.at(-1)!.input).toStartWith("你是 Sidekick 的 Slack 分诊会话（");
+    expect(route(db, threadKey("C1", "100.000001"), "mcp:t1", { decision: "new" }, now)).toBe("noted");
+  });
+
+  test("after a sidekick upgrade the same triage thread is told once to read its how-to again", async () => {
+    const db = freshDb();
+    const now = Date.now();
+    const t3 = fakeT3();
+    event(db, now, { ts: "100.000001" });
+    await dispatchT3(db, t3.opts(now));
+    setMeta(db, TRIAGE_META, JSON.stringify({ ...JSON.parse(getMeta(db, TRIAGE_META)!), version: "0.0.1" }));
+    event(db, now, { ts: "200.000001", channel: "C2" });
+    await dispatchT3(db, t3.opts(now));
+    expect(t3.calls.at(-1)!.input).toContain("Sidekick 升级了");
+    expect(JSON.parse(getMeta(db, TRIAGE_META)!)).toMatchObject({ id: "mcp:t1", version: VERSION });
+    event(db, now, { ts: "300.000001", channel: "C3" });
+    await dispatchT3(db, t3.opts(now));
+    expect(t3.calls.at(-1)!.input).not.toContain("Sidekick 升级了");
+    expect(triageRows(db).map((r) => r.triage_thread)).toEqual(["mcp:t1", "mcp:t1", "mcp:t1"]);
+  });
+
+  test("another triage model starts a new triage thread: an open one keeps the model it started on", async () => {
+    const db = freshDb();
+    const now = Date.now();
+    const t3 = fakeT3();
+    event(db, now, { ts: "100.000001" });
+    await dispatchT3(db, t3.opts(now));
+    setMeta(db, TRIAGE_META, JSON.stringify({ ...JSON.parse(getMeta(db, TRIAGE_META)!), model: "claude-older" }));
+    event(db, now, { ts: "200.000001", channel: "C2" });
+    await dispatchT3(db, t3.opts(now));
+    expect(triageRows(db).map((r) => r.triage_thread)).toEqual(["mcp:t1", "mcp:t2"]);
   });
 
   test("each turn lists every thread open in the project, mine too, the most lately active first", async () => {
@@ -286,6 +299,27 @@ describe("the triage thread decides (sidekick route)", () => {
     const r = await dispatchT3(db, t3.opts(now + TRIAGE_TIMEOUT_MS));
     expect(r).toMatchObject({ sent: 1, started: 1, routed: [{ decision: "timeout", target: "mcp:t2" }] });
     expect(route(db, threadKey("C1", "100.000001"), "mcp:t1", { decision: "skip", reason: "x" })).toBe("timeout");
+  });
+
+  test("a triage thread that let a conversation time out is given up on: the next new one starts another", async () => {
+    const db = freshDb();
+    const now = Date.now();
+    const t3 = fakeT3();
+    event(db, now, { ts: "100.000001" });
+    await dispatchT3(db, t3.opts(now));
+    const later = now + TRIAGE_TIMEOUT_MS;
+    await dispatchT3(db, t3.opts(later)); // C1 gets mcp:t2
+    expect(triageCheck(db, later)).toMatchObject({ status: "warn", detail: expect.stringMatching(/^现在没有分诊会话.*超时 1 个/) });
+    event(db, later, { ts: "200.000001", channel: "C2" });
+    expect(await dispatchT3(db, t3.opts(later))).toMatchObject({ triaged: 1 });
+    expect(triageRows(db).map((r) => r.triage_thread)).toEqual(["mcp:t1", "mcp:t3"]);
+    expect(t3.titles.get("mcp:t3")).toBe("Slack 分诊");
+    expect(t3.calls.at(-1)!.input).not.toContain("- mcp:t1「"); // the one given up on is no thread to hand to
+    // mcp:t3 decides in time, and stays
+    await t3.decideAll(db, later, { decision: "skip", reason: "x" });
+    event(db, later + HOUR, { ts: "300.000001", channel: "C3" });
+    await dispatchT3(db, t3.opts(later + HOUR));
+    expect(triageRows(db).at(-1)!.triage_thread).toBe("mcp:t3");
   });
 
   test("messages in a conversation waiting for triage wait with it, then follow its decision", async () => {
@@ -698,6 +732,37 @@ describe("a busy thread gets nothing until it is free", () => {
     expect(sends(t3)).toHaveLength(1);
     expect(sends(t3)[0]!.input).toContain("## 对话 thread:C2:200.000001");
     expect(sends(t3)[0]!.input).toContain("## 对话 thread:C3:300.000001");
+  });
+
+  test("a triage thread stuck after its decisions: a new conversation that waited TRIAGE_TIMEOUT_MS starts another", async () => {
+    const db = freshDb();
+    const now = Date.now();
+    const t3 = fakeT3();
+    event(db, now, { ts: "100.000001", ageSec: 900 });
+    await dispatchT3(db, t3.opts(now));
+    await t3.decideAll(db, now, { decision: "skip", reason: "x" });
+    t3.listed.set("mcp:t1", { status: "idle", waitingForInput: true });
+    const later = now + HOUR;
+    event(db, later, { channel: "C2", ts: "200.000001", ageSec: 60 });
+    // Only just come: I may be talking to the triage thread myself.
+    expect(await dispatchT3(db, t3.opts(later))).toMatchObject({ triaged: 0 });
+    expect(await dispatchT3(db, t3.opts(later + TRIAGE_TIMEOUT_MS - 60_001))).toMatchObject({ triaged: 0 });
+    expect(await dispatchT3(db, t3.opts(later + TRIAGE_TIMEOUT_MS - 60_000))).toMatchObject({ triaged: 1 });
+    expect(triageRows(db).map((r) => r.triage_thread)).toEqual(["mcp:t1", "mcp:t2"]);
+  });
+
+  test("a triage thread at work on what it was just handed is not stuck, however old the message that waits", async () => {
+    const db = freshDb();
+    const now = Date.now();
+    const t3 = fakeT3();
+    event(db, now, { ts: "100.000001", ageSec: 900 });
+    await dispatchT3(db, t3.opts(now));
+    t3.listed.set("mcp:t1", { status: "running" });
+    event(db, now, { channel: "C2", ts: "200.000001", ageSec: 3600 });
+    expect(await dispatchT3(db, t3.opts(now + 60_000))).toMatchObject({ triaged: 0 });
+    t3.listed.set("mcp:t1", { status: "idle" });
+    expect(await dispatchT3(db, t3.opts(now + 60_000))).toMatchObject({ triaged: 1 });
+    expect(triageRows(db).map((r) => r.triage_thread)).toEqual(["mcp:t1", "mcp:t1"]);
   });
 
   test("triage's decision for a busy thread is carried out once it is free", async () => {
