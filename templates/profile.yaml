@@ -10,7 +10,7 @@ slack:
 
 # 每条私信、@ 你的消息，交给它处理：一个任务一个会话
 agent:
-  model: claude-opus-5-5
+  model: claude-opus-5-6
   effort: medium
   maxTurns: 40
   concurrency: 2
@@ -19,7 +19,7 @@ agent:
 
 # 在面板里手动派的活
 manual:
-  model: claude-opus-5-5
+  model: claude-opus-5-6
   effort: medium
   maxTurns: 60
 

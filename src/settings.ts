@@ -16,7 +16,7 @@ import { expandHome, HOME, log } from "./util.ts";
 
 export const SETTINGS_FILE = join(HOME, ".config/sidekick/settings.json");
 
-export const MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"] as const;
+export const MODELS = ["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"] as const;
 export const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 
 const MergeHours = z.number().min(0).max(720).nullable();

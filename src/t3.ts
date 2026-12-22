@@ -61,7 +61,7 @@ export const TRIAGE_TIMEOUT_MS = 10 * 60_000;
  * The triage thread runs on a quick model: it only reads and decides. On the default Opus 5.5 its first
  * turn took 9 minutes (2026-12-17). If T3 no longer has it, the triage thread starts on the project's default.
  */
-export const TRIAGE_MODEL = ["--provider", "claudeAgent", "--model", "claude-sonnet-5-5"];
+export const TRIAGE_MODEL = ["--provider", "claudeAgent", "--model", "claude-sonnet-5-6"];
 /**
  * meta: the triage thread new conversations go to, JSON {id, version, model}. It stays the same one:
  * triage keeps nothing in its context (each turn lists the open threads). `version` is the sidekick whose
