@@ -716,6 +716,20 @@ describe("a busy thread gets nothing until it is free", () => {
     expect(await dispatchT3(db, t3.opts(now))).toMatchObject({ sent: 1 });
   });
 
+  test("a fresh reply that is not to me does not let a held message through", async () => {
+    for (const state of [{ status: "idle", waitingForInput: true }, { status: "running" }]) {
+      const db = freshDb();
+      const now = Date.now();
+      const t3 = fakeT3();
+      await inThread(t3, db, now);
+      t3.listed.set("mcp:t2", state);
+      const held = event(db, now, { thread_ts: "100.000001", ageSec: 60, text: "<@UME> any news?" });
+      event(db, now, { kind: "reply", thread_ts: "100.000001", ageSec: 1, text: "someone else, to someone else" });
+      expect(await dispatchT3(db, t3.opts(now))).toMatchObject({ sent: 0 });
+      expect(row(db, held).delivered_at).toBeNull();
+    }
+  });
+
   test("a busy triage thread: new conversations wait, then go in one triage turn", async () => {
     const db = freshDb();
     const now = Date.now();

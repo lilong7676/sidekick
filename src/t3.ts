@@ -380,7 +380,9 @@ export interface T3Tick {
 
 /**
  * Conversations whose messages this pass may hand over (in a Slack thread T3 holds, or the inbox's: no
- * one else claimed them; desk.ts take) and that have gone quiet (DESK_QUIET_MS), oldest message first.
+ * one else claimed them; desk.ts take), oldest message first. The oldest message has to be past
+ * DESK_QUIET_MS, not the newest: take skips a reply that is not to me, so a fresh one does not keep the
+ * messages before it from going out, and the busy check must not be left out for it.
  */
 function readyConversations(db: Database, now: number): Map<string, EventRow[]> {
   const rows = db.prepare(`SELECT * FROM events WHERE source = 'slack' AND task_id IS NULL AND delivered_at IS NULL
@@ -392,7 +394,7 @@ function readyConversations(db: Database, now: number): Map<string, EventRow[]> 
     if (!t3Held.has(k) && (ev.kind === "reply" || claimOf(db, ev, now))) continue;
     by.set(k, [...(by.get(k) ?? []), ev]);
   }
-  for (const [k, evs] of by) if (Number(evs.at(-1)!.ts) * 1000 > now - DESK_QUIET_MS) by.delete(k);
+  for (const [k, evs] of by) if (Number(evs[0]!.ts) * 1000 > now - DESK_QUIET_MS) by.delete(k);
   return by;
 }
 
