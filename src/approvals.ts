@@ -163,6 +163,7 @@ export async function processDecisions(
           }
           db.prepare("UPDATE approvals SET status = 'executed', result = 'executed: sent' WHERE id = ?").run(a.id);
           if (task && !hasPending(db, a.task_id)) setTaskStatus(db, a.task_id, "done", { outcome: "replied" });
+          settleResent(db, a);
           log(`approvals: ${a.id} sent for ${a.task_id}${a.decision_note === AUTO_NOTE ? " (full mode)" : a.decision_note === RULE_NOTE ? " (by a rule)" : ""}`);
           try {
             await onSent?.(a, edited ? payload.editedText : payload.text);
@@ -230,6 +231,23 @@ function settleFromSlack(db: Database, a: ApprovalRow, from: "pending" | "approv
   }
   log(`approvals: ${a.id} ${sent !== null ? "was sent from Slack" : "had its draft deleted in Slack"} (${a.task_id})`);
   return true;
+}
+
+/**
+ * This reply went out: an earlier try at it that failed no longer needs me. A session tries again with
+ * `sidekick reply`, which makes a card of its own (desk.ts deskReply), so the failed one would wait for me
+ * for good. The same reply: to the same place, in the same words. An answer to one message may come in
+ * two parts, and the second says nothing of the first.
+ */
+function settleResent(db: Database, a: ApprovalRow): void {
+  const earlier = db.prepare(`
+    SELECT DISTINCT f.task_id AS id FROM approvals f JOIN tasks ft ON ft.id = f.task_id, approvals s
+    WHERE s.id = ? AND f.kind = 'outbound' AND f.status = 'failed' AND f.created_at <= s.created_at AND f.id != s.id AND ft.status = 'needs_me'
+      AND json_extract(f.payload, '$.channel') = json_extract(s.payload, '$.channel')
+      AND json_extract(f.payload, '$.threadTs') IS json_extract(s.payload, '$.threadTs')
+      AND json_extract(f.payload, '$.text') = json_extract(s.payload, '$.text')`)
+    .all(a.id) as Array<{ id: string }>;
+  for (const { id } of earlier) if (!hasPending(db, id)) setTaskStatus(db, id, "done", { outcome: "replied", summary: null });
 }
 
 function hasPending(db: Database, taskId: string): boolean {

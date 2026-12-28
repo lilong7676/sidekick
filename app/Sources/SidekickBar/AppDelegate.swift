@@ -40,7 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         popover.contentSize = NSSize(width: 440, height: 680)
         popover.contentViewController = panel
 
-        notifier = Notifier(client: client) { [weak self] taskId in self?.openTask(taskId) }
+        notifier = Notifier(client: client) { [weak self] taskId in self?.open(taskId) }
 
         // The daemon lives in this app: register it, or restart it after an upgrade.
         DaemonService.ensure(runtime: client.runtime())
@@ -108,15 +108,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func openTask(_ taskId: String) {
+    /// The window if it is open, else the popover; on this task, or as it was left.
+    private func open(_ taskId: String?) {
         if let window, window.isVisible {
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
-            windowPanel?.show(taskId: taskId)
+            if let taskId { windowPanel?.show(taskId: taskId) }
             return
         }
         if !popover.isShown { togglePopover() }
-        panel.show(taskId: taskId)
+        if let taskId { panel.show(taskId: taskId) }
     }
 
     private func showMenu() {
@@ -225,6 +226,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     self.inboxGone = state.desk?.inbox == "gone" ? state.desk : nil
                     self.setBadge(state.attention ?? 0, online: true)
                     self.notifier.announce(approvals: approvals, tasks: tasks, show: state.notifyMacos ?? true)
+                    if let asks = state.board?.asks { self.notifier.announce(asks: asks, show: state.notifyMacos ?? true) }
                     self.notifier.announceDeleted(state.draftsDeleted ?? [], show: state.notifyMacos ?? true)
                 }
             } catch {

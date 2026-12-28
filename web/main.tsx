@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { api, ApiError, isNative, native, subscribe, token, type State } from "./api.ts";
 import { langFromPreferred, setLang, t } from "../src/i18n.ts";
 import { clock, Icon, type IconName, Logo } from "./ui.tsx";
+import { Board, type Column } from "./board.tsx";
 import { Inbox, type Seg } from "./inbox.tsx";
 import { TaskDetail } from "./detail.tsx";
 import { Connections, LinearPage } from "./connections.tsx";
@@ -39,6 +40,8 @@ function App() {
   const [tab, setTab] = useState<Tab>("inbox");
   const [task, setTask] = useState<string | null>(null);
   const [seg, setSeg] = useState<Seg>("attention");
+  const [column, setColumn] = useState<Column>("me");
+  const [adding, setAdding] = useState(false);
   const [connPage, setConnPage] = useState<"home" | "linear">("home");
   const [setPage, setSetPage] = useState<SettingsPage>("home");
   const [personaSeen, setPersonaSeen] = useState(false);
@@ -101,6 +104,11 @@ function App() {
   if (!authed) return <TokenGate onDone={() => setAuthed(true)} />;
 
   const full = state?.mode === "full";
+  const hasBoard = state?.handler === "t3";
+  const pages = {
+    onPersona: () => go("persona"), onLinear: () => go("conn", () => setConnPage("linear")),
+    onDoctor: () => go("settings", () => setSetPage("doctor")), onAbout: () => go("settings", () => setSetPage("about")),
+  };
   const backToSemi = async () => {
     try {
       await api("/api/settings", { method: "PUT", body: { mode: "semi" } });
@@ -109,6 +117,7 @@ function App() {
       setErr(String((e as Error).message));
     }
   };
+  const home = hasBoard ? t("看板", "Board") : t("收件箱", "Inbox");
   const tabBtn = (id: Tab, icon: IconName, label: string, badge?: number | "dot") => (
     <button class={tab === id ? "on" : ""} onClick={() => tapTab(id)}>
       <Icon name={icon} size="l" />{label}
@@ -129,6 +138,10 @@ function App() {
               <Icon name={full ? "zap" : "shield"} size="s" />{full ? t("全托管", "Full auto") : t("半托管", "Approve first")}
             </button>
           )}
+          {hasBoard && !state?.setup && (
+            <button class="ibtn" title={t("派活", "Give it a task")} aria-label={t("派活", "Give it a task")} aria-expanded={adding}
+              onClick={() => { setAdding(!(adding && tab === "inbox" && !task)); go("inbox", () => setTask(null)); }}><Icon name="plus" /></button>
+          )}
           {isNative() && <button class="ibtn" title={t("在独立窗口打开", "Open in a window")} onClick={() => native({ type: "openWindow" })}><Icon name="window" /></button>}
         </div>
       </header>
@@ -144,17 +157,17 @@ function App() {
         </div>
       )}
       <div class="body" ref={bodyRef}>
-        <div class="inner">
+        <div class={`inner ${hasBoard && tab === "inbox" && !task && !state?.setup ? "wide" : ""}`}>
           {err && <div class="error">{err}</div>}
           {state?.setup ? (
             <Setup setup={state.setup} doctorAt={state.doctor?.at} />
           ) : (
             <>
               {tab === "inbox" && (task
-                ? <TaskDetail id={task} tick={tick} onBack={() => setTask(null)} />
-                : <Inbox state={state} tick={tick} seg={seg} setSeg={setSeg} onOpen={openTask}
-                    onPersona={() => go("persona")} onLinear={() => go("conn", () => setConnPage("linear"))}
-                    onDoctor={() => go("settings", () => setSetPage("doctor"))} onAbout={() => go("settings", () => setSetPage("about"))} />)}
+                ? <TaskDetail id={task} tick={tick} back={home} onBack={() => setTask(null)} />
+                : hasBoard
+                  ? <Board state={state} tick={tick} column={column} setColumn={setColumn} adding={adding} onOpen={(id) => { setAdding(false); openTask(id); }} {...pages} />
+                  : <Inbox state={state} tick={tick} seg={seg} setSeg={setSeg} onOpen={openTask} {...pages} />)}
               {tab === "conn" && (connPage === "linear"
                 ? <LinearPage state={state} onBack={() => setConnPage("home")} />
                 : <Connections state={state} onLinear={() => setConnPage("linear")} onDoctor={() => go("settings", () => setSetPage("doctor"))} />)}
@@ -168,7 +181,7 @@ function App() {
       </div>
       {!state?.setup && (
         <nav class="tabbar">
-          {tabBtn("inbox", "inbox", t("收件箱", "Inbox"), state?.attention)}
+          {tabBtn("inbox", "inbox", home, state?.attention)}
           {tabBtn("conn", "link", t("连接", "Connections"), connTrouble ? "dot" : undefined)}
           {tabBtn("persona", "user", t("分身", "Persona"))}
           {tabBtn("settings", "sliders", t("设置", "Settings"), (d && d.fail + d.warn > 0) || state?.update ? "dot" : undefined)}

@@ -200,6 +200,8 @@ export interface State {
   /** The one-line install, which is also how to upgrade. */
   installCommand?: string;
   mode?: "semi" | "full";
+  /** Who works on Slack (src/settings.ts). t3: the first tab is the board, not the inbox. */
+  handler?: "sidekick" | "desktop" | "t3";
   /** In full mode by timetable: when that window ends. */
   modeUntil?: number | null;
   slack?: SlackStatus | null;
@@ -282,6 +284,25 @@ export interface Handoff {
   /** Replies its thread sent through sidekick: task ids, shown on the card instead of cards of their own. */
   replies: Array<{ task: string; at: number }>;
 }
+
+/** GET /api/board (src/board.ts BoardColumns). */
+export interface CardQuestion {
+  id: string; question: string; options: string[]; kind: string; due: string | null; askedAt: number | null;
+  /** The session's own words; unread: it has gone on since, and may have its answer. */
+  quote: string; unread: boolean;
+  /** leaving: answered, and can still be taken back until sendAt. */
+  state: "open" | "leaving" | "failed"; answer: string | null; sendAt: number | null; error: string | null; mayHaveArrived: boolean;
+}
+export interface MatterCard {
+  type: "matter"; key: string; title: string; questions: CardQuestion[]; asides: string[];
+  answers: Array<{ id: string; question: string; answer: string; sent: boolean; hold: string | null; undoable: boolean }>;
+  sessions: Array<{ id: string; title: string; state: "running" | "stopped" | "failed" | "waiting"; link: string | null }>;
+  summary: string | null; waiting: Array<{ who: string; what: string }>; next: string | null; at: number; unanswered: number;
+}
+export type BoardItem = MatterCard
+  | { type: "task"; key: string; at: number; task: Task; approvals: Approval[] }
+  | { type: "handoff"; key: string; at: number; handoff: Handoff };
+export interface BoardPage { me: BoardItem[]; doing: BoardItem[]; waiting: BoardItem[]; done: BoardItem[]; t3: "ok" | "down"; reading: boolean }
 
 /** Signing in to Slack from the panel (src/slacklogin.ts). */
 export interface LoginJob { state: "idle" | "running" | "ok" | "failed"; startedAt: number | null; message: string }

@@ -79,6 +79,8 @@ Slack is polled every 5 minutes. Realtime mode (Connections → Slack) handles n
   <img src="docs/images/settings.png" width="400" alt="Settings: replies, which messages, notifications, model, Continue in Claude, workspace, language, diagnostics">
 </p>
 
+When T3 Code handles Slack, the first tab is a **board** instead of the inbox (the screenshot above shows the inbox). It sorts the threads you have open in T3 Code into three columns: waiting for you, under way, and waiting for others. A question a thread asked you is answered right on its card, with one click or a line of your own; you can undo it for 5 seconds, then it goes back to that thread. Sonnet finds the questions by reading a thread once it has been quiet for two minutes, on your own Claude Code plan. Diagnostics shows how often that ran in a day and what it cost.
+
 Connections has a card for each place work comes from or goes to: Slack (sign-in, realtime mode, polling, who handles it), Linear (who may hand work over, which project each team's issues run in, the relay and credentials) and T3 Code.
 
 In Settings you can:

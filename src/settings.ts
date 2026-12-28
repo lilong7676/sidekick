@@ -61,6 +61,11 @@ const SettingsSchema = z.object({
    */
   handler: z.enum(["sidekick", "desktop", "t3"]).default("sidekick"),
   /**
+   * T3 thread groups that hold unrelated odds and ends, by name: on the board (board.ts) each of their
+   * threads is a card of its own, while any other group is one matter and one card. No switch in the panel.
+   */
+  boardMiscGroups: z.array(z.string().trim().min(1).max(100)).max(50).default(["Slack"]),
+  /**
    * What not to work on (intake.ts): messages from these people, @-mentions in these channels (Slack
    * ids). They still become tasks, closed as skipped, so I can see them and run one anyway.
    */

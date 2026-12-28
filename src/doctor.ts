@@ -399,6 +399,27 @@ export function triageCheck(db: Database | null, now: number): Body {
   };
 }
 
+/** handler t3: how often sessions were read for the board in the last day, what that cost, and whether it works (board-read.ts). */
+export function boardCheck(db: Database | null, now: number): Body {
+  if (!db) return { status: "ok", detail: t("账本打不开，看不了", "The ledger did not open") };
+  const r = db.prepare("SELECT COUNT(*) reads, COALESCE(SUM(calls), 0) calls, COALESCE(SUM(cost_usd), 0) cost, COUNT(error) failed FROM board_reads WHERE at > ?")
+    .get(now - 24 * 3600_000) as { reads: number; calls: number; cost: number; failed: number };
+  const last = db.prepare("SELECT at, error FROM board_reads ORDER BY id DESC LIMIT 1").get() as { at: number; error: string | null } | null;
+  const detail = t(
+    `24 小时内读了 ${r.reads} 次会话，调用模型 ${r.calls} 次，花费 $${r.cost.toFixed(2)}${r.failed ? `，失败 ${r.failed} 次` : ""}`,
+    `Last 24 h: sessions read ${r.reads} time(s), ${r.calls} model call(s), $${r.cost.toFixed(2)}${r.failed ? `, ${r.failed} failed` : ""}`,
+  );
+  if (!last?.error) return { status: "ok", detail };
+  return {
+    status: "warn",
+    detail: `${detail}${t("。最近一次失败：", ". The last one failed: ")}${last.error}`,
+    fix: t(
+      "看板上的问题停在上一次读到的样子，10 分钟后自动再试。一直失败就在终端跑一次 claude，看是不是登录过期或额度用完了",
+      "The board stays as last read and tries again after 10 minutes. If it keeps failing, run claude in a terminal: the sign-in may have expired, or the usage limit been reached",
+    ),
+  };
+}
+
 /** Linear on: the app's credentials and token, that the app is in the workspace, and who may hand work over (linear.ts). */
 async function linearAppCheck(api: LinearApi, now: number): Promise<Body> {
   const store = loadLinearStore();
@@ -521,7 +542,7 @@ export async function runDoctor(input: DoctorInput): Promise<DoctorReport> {
     ...(input.profile && (settings.handler === "t3" || linearIsOn)
       ? [check("t3", settings.handler === "t3" ? t("T3 Code 接 Slack", "Slack in T3 Code") : t("T3 Code 接 Linear", "Linear in T3 Code"), () => t3Check(input.profile!))]
       : []),
-    ...(input.profile && settings.handler === "t3" ? [check("triage", t("T3 的 Slack 分诊", "Slack triage in T3"), () => triageCheck(input.db, now))] : []),
+    ...(input.profile && settings.handler === "t3" ? [check("triage", t("T3 的 Slack 分诊", "Slack triage in T3"), () => triageCheck(input.db, now)), check("board", t("看板", "Board"), () => boardCheck(input.db, now))] : []),
     ...(input.profile && linearIsOn
       ? [
           check("linear-app", t("Linear app", "Linear app"), () => linearAppCheck(input.linearApi ?? linearApi(), now)),

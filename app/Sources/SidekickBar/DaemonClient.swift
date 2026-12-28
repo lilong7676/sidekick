@@ -22,6 +22,19 @@ struct DaemonState: Decodable {
     let draftsDeleted: [DeletedDraft]?
     /** The Slack inbox session of the Claude desktop app (desk.ts DeskStatus); null unless handler is desktop. */
     let desk: DeskStatus?
+    /** The board (handler t3); null when the panel shows the inbox. */
+    let board: BoardState?
+}
+
+struct BoardState: Decodable {
+    /** What waits for me there now (board.ts asks); null while sessions are being read, so what they ask is told of at once. */
+    let asks: [BoardAsk]?
+}
+
+struct BoardAsk: Decodable {
+    let id: String
+    let title: String
+    let text: String
 }
 
 struct DeskStatus: Decodable {
