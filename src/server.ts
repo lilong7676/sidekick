@@ -10,6 +10,8 @@ import { chmodSync, existsSync, mkdirSync, openSync, readSync, closeSync, statSy
 import { dirname, join } from "node:path";
 import index from "../web/index.html";
 import { decide, SIGN_APPROVED, SIGN_AUTO } from "./approvals.ts";
+import { answerQuestion, BoardConflict, dropQuestion, retryAnswer, undoAnswer } from "./board.ts";
+import type { Board } from "./board-run.ts";
 import type { Profile } from "./config.ts";
 import type { RunRow } from "./db.ts";
 import type { DeskStatus } from "./desk.ts";
@@ -26,7 +28,7 @@ import { SUGGESTED_ROOT, useWorkspace } from "./setup.ts";
 import type { SlackLogin } from "./slacklogin.ts";
 import { lang, t } from "./i18n.ts";
 import { INSTALL_COMMAND, type UpdateInfo } from "./update.ts";
-import { BINARY_MTIME, expandHome, log, RUNTIME_FILE, VERSION } from "./util.ts";
+import { BINARY_MTIME, expandHome, hash, log, RUNTIME_FILE, VERSION } from "./util.ts";
 
 function settingsView(profile: Profile, file?: string) {
   const s = loadSettings(file);
@@ -76,6 +78,8 @@ export interface ServerDeps {
   slack?: () => SlackStatus;
   /** The Slack inbox of the Claude desktop app (handler desktop), or null: the menu bar warns while it is gone. */
   desk?: () => DeskStatus | null;
+  /** The board (board-run.ts), shown instead of the inbox while the handler is t3. */
+  board?: Board;
   /** A newer Sidekick on GitHub Releases (update.ts), or null. */
   update?: () => UpdateInfo | null;
   /** The relay connection for Linear (relay.ts), or null when Linear is off. */
@@ -127,6 +131,8 @@ function str(v: unknown, name: string, max: number, required = false): string | 
   if (v.length > max) throw new HttpError(400, t(`${name} 超过 ${max} 个字符`, `${name} is longer than ${max} characters`));
   return v;
 }
+
+const missing = (name: string): never => { throw new HttpError(400, t(`缺少 ${name}`, `${name} is missing`)); };
 
 function idParam(v: string | undefined): string {
   if (!v || !ID.test(v)) throw new HttpError(400, t("id 格式不对", "Malformed id"));
@@ -220,6 +226,7 @@ function launch(opts: LaunchOptions, build: (authed: Authed) => Record<string, u
         return await handler(req);
       } catch (e) {
         if (e instanceof HttpError) return json({ error: e.message }, e.status);
+        if (e instanceof BoardConflict) return json({ error: e.message }, 409);
         const msg = String((e as Error).message ?? e);
         log(`api: ${req.method} ${new URL(req.url).pathname} failed: ${msg.slice(0, 300)}`);
         return json({ error: msg.slice(0, 300) }, 400);
@@ -289,11 +296,27 @@ export function startServer(deps: ServerDeps): Served {
     roots: () => [profile.root, ...Object.values(linearAccess(loadLinearStore(linearFile)).teams)],
     worthAsking: () => handoffThreads(db).length > 0,
   });
-  // What needs me: the ledger's, and the T3 threads waiting for my answer (the inbox lists both).
+  /** The board, while the handler is t3. */
+  const handler = () => loadSettings(deps.settingsFile).handler;
+  const board = () => (deps.board && handler() === "t3" ? deps.board : null);
+  // What needs me: on the board, its first column. In the inbox, the ledger's and the T3 threads waiting for
+  // my answer (it lists both).
   const summary = () => {
     const s = stateSummary(db);
-    return { ...s, attention: s.attention + waitingForMe(handoffs(db, t3States.now())) };
+    const b = board();
+    const columns = b?.columns(t3States.now());
+    return {
+      ...s,
+      handler: handler(),
+      attention: columns ? columns.me.length : s.attention + waitingForMe(handoffs(db, t3States.now())),
+      board: columns ? { asks: b!.asks(), version: hash(columns) } : null,
+    };
   };
+  /** One of my actions on a question. */
+  const onQuestion = (authed: Authed, act: (id: string, b: Record<string, unknown>) => void) => authed(async (req) => {
+    act(idParam(req.params.id), await body(req));
+    return json({ ok: true });
+  });
   const live = () => ({ slack: deps.slack?.() ?? null, desk: deps.desk?.() ?? null, linear: deps.linear?.() ?? null, doctor: doctorSummary(deps.doctor?.report()), update: deps.update?.() ?? null, installCommand: INSTALL_COMMAND });
   return launch(deps, (authed) => ({
     "/": index,
@@ -341,6 +364,24 @@ export function startServer(deps: ServerDeps): Served {
         return json({ items: handoffs(db, st), t3: st ? "ok" : handoffThreads(db).length ? "down" : "idle" });
       }),
     },
+    "/api/board": {
+      GET: authed(async () => {
+        const b = board();
+        if (!b) throw new HttpError(404, t("「谁来处理 Slack」选了 T3 Code 才有看板", "There is a board only while T3 Code handles Slack"));
+        const up = await b.refresh();
+        return json({ ...b.columns(await t3States.fresh()), t3: up ? "ok" : "down", reading: b.isReading });
+      }),
+    },
+    // My answer to a question. It goes to the session UNDO_MS later (board.ts), so undo can still stop it.
+    "/api/board/questions/:id/answer": {
+      POST: onQuestion(authed, (id, b) => {
+        answerQuestion(db, id, str(b.answer, "answer", 4000, true)!.trim() || missing("answer"));
+        deps.board?.answered();
+      }),
+    },
+    "/api/board/questions/:id/undo": { POST: onQuestion(authed, (id) => undoAnswer(db, id)) },
+    "/api/board/questions/:id/retry": { POST: onQuestion(authed, (id) => { retryAnswer(db, id); deps.board?.answered(0); }) },
+    "/api/board/questions/:id/drop": { POST: onQuestion(authed, (id) => dropQuestion(db, id)) },
     "/api/linear": {
       GET: authed(async () => json(await linearState())),
       PUT: authed(async (req) => {
@@ -495,7 +536,7 @@ export function startServer(deps: ServerDeps): Served {
         return stream((send) => {
           const extra = live();
           const now = summary();
-          const fp = `${fingerprint(db)}:${now.attention}:${JSON.stringify(extra)}`;
+          const fp = `${fingerprint(db)}:${now.attention}:${JSON.stringify(now.board)}:${JSON.stringify(extra)}`;
           if (fp !== last) {
             last = fp;
             send("changed", { ...now, ...extra });

@@ -3,9 +3,10 @@
 // can be slotted in later (ADR 0001); today the only implementation spawns the Claude Code CLI.
 
 import { createWriteStream, mkdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Profile } from "./config.ts";
-import { CLAUDE, cleanEnv, SELF } from "./util.ts";
+import { CLAUDE, cleanEnv, runProcess, SELF } from "./util.ts";
 
 export interface LaunchSpec {
   cwd: string;
@@ -220,23 +221,27 @@ export function startRun(spec: LaunchSpec, prompt: string, session: { id: string
   return { pid: proc.pid, done, cancel: () => proc.kill("SIGTERM") };
 }
 
-/** One-shot call with no tools that returns the final text (stage 1). */
-export async function oneShot(spec: Omit<LaunchSpec, "allow" | "ask" | "deny">, prompt: string): Promise<{ text: string; costUsd: number | null }> {
-  const args = ["-p", prompt, "--output-format", "json", "--model", spec.model, "--max-turns", String(spec.maxTurns),
-    "--permission-mode", "auto", "--tools", spec.tools ?? ""];
-  if (spec.lean) args.push("--setting-sources", "project,local");
-  const proc = Bun.spawn([CLAUDE, ...args], { cwd: spec.cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore", env: cleanEnv() });
-  const timer = setTimeout(() => proc.kill("SIGTERM"), spec.timeoutMs);
-  const stdout = await new Response(proc.stdout).text();
-  const stderr = await new Response(proc.stderr).text();
-  await proc.exited;
-  clearTimeout(timer);
-  let res: { result?: string; total_cost_usd?: number; is_error?: boolean };
+/**
+ * One question to the model, one answer: no tools, no MCP servers, nothing of the person's own setup, no
+ * transcript kept. The prompt goes through stdin (it holds whole conversations, too long for argv).
+ * Throws when claude gives no answer, with what the call cost on the error if it says.
+ */
+export async function oneShot(o: { model: string; system: string; prompt: string; timeoutMs: number }): Promise<{ text: string; costUsd: number }> {
+  const args = ["-p", "--output-format", "json", "--model", o.model, "--max-turns", "1", "--tools", "", "--setting-sources", "project,local",
+    "--strict-mcp-config", "--no-session-persistence", "--system-prompt", o.system];
+  // The temp dir: no project there, so no CLAUDE.md or settings to pick up.
+  const r = await runProcess([CLAUDE, ...args], { input: o.prompt, timeoutMs: o.timeoutMs, cwd: tmpdir() });
+  let res: { result?: unknown; total_cost_usd?: unknown; is_error?: unknown };
   try {
-    res = JSON.parse(stdout);
+    res = JSON.parse(r.stdout);
   } catch {
-    throw new Error(`claude returned no JSON: ${(stderr || stdout).slice(-300)}`);
+    throw new OneShotError(`claude returned no JSON (exit ${r.code}): ${(r.stderr || r.stdout).trim().slice(-300)}`, 0);
   }
-  if (res.is_error) throw new Error(`claude error: ${String(res.result).slice(0, 300)}`);
-  return { text: res.result ?? "", costUsd: res.total_cost_usd ?? null };
+  const costUsd = typeof res.total_cost_usd === "number" ? res.total_cost_usd : 0;
+  if (res.is_error || typeof res.result !== "string") throw new OneShotError(`claude error: ${String(res.result).slice(0, 300)}`, costUsd);
+  return { text: res.result, costUsd };
+}
+
+export class OneShotError extends Error {
+  constructor(message: string, readonly costUsd: number) { super(message); }
 }

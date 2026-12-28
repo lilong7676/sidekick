@@ -8,7 +8,9 @@ import { AUTO_NOTE, processDecisions, reconcileDrafts } from "./approvals.ts";
 import type { Profile } from "./config.ts";
 import { openDb, setTaskStatus, type RunRow, type TaskRow } from "./db.ts";
 import { AutoDoctor, runDoctor } from "./doctor.ts";
-import { notifyAutoSent, notifyLocal, notifyPending } from "./notify.ts";
+import { Board } from "./board-run.ts";
+import { t3Source } from "./board-t3.ts";
+import { notifyAsks, notifyAutoSent, notifyLocal, notifyPending } from "./notify.ts";
 import { Realtime, type SlackStatus } from "./realtime.ts";
 import { startServer, startSetupServer } from "./server.ts";
 import { Trials } from "./trial.ts";
@@ -279,12 +281,15 @@ export async function runDaemon(profiles: Profile[], opts: DaemonOptions = {}): 
   // The API serves the first profile; the menu bar app talks to it.
   let lastClient = 0;
   const trials = new Trials(first.profile, first.db);
+  // The board (handler t3): what my T3 threads wait for me on.
+  const board = new Board(first.db, { source: t3Source(first.db, first.profile.root), miscGroups: () => loadSettings().boardMiscGroups });
   startServer({
     profile: first.profile,
     db: first.db,
     onClientSeen: () => { lastClient = Date.now(); },
     slack: slackStatus,
     desk: deskStatus,
+    board,
     update: () => update,
     linear: linearStatus,
     linearAtStart: linearStore,
@@ -299,6 +304,7 @@ export async function runDaemon(profiles: Profile[], opts: DaemonOptions = {}): 
   const shutdown = () => {
     realtime.stop();
     trials.stop();
+    board.stop();
     relay?.stop();
     awake.set(false);
     for (const s of states) {
@@ -500,6 +506,11 @@ export async function runDaemon(profiles: Profile[], opts: DaemonOptions = {}): 
           }
         }
         await notifyPending(db, channels);
+        if (s === first) {
+          await board.tick(settings.handler === "t3");
+          const asks = settings.handler === "t3" ? board.asks() : null;
+          if (asks) notifyAsks(db, asks, channels.macos);
+        }
       } catch (e) {
         log(`daemon: tick failed: ${String((e as Error).stack ?? e).slice(0, 600)}`);
       }

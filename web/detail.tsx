@@ -158,7 +158,7 @@ function LogView({ run }: { run: Run }) {
 /** The sender, from a task title written "<name>：<message>" (intake.ts). */
 export const senderOf = (title: string) => /^(.{1,40}?)[：:]/.exec(title)?.[1]?.replace(/（.*$|\(.*$/, "").trim() ?? null;
 
-export function TaskDetail({ id, tick, onBack }: { id: string; tick: number; onBack: () => void }) {
+export function TaskDetail({ id, tick, back: backTo, onBack }: { id: string; tick: number; /** The name of the page it goes back to. */ back: string; onBack: () => void }) {
   const [d, setD] = useState<Detail | null>(null);
   const [err, setErr] = useState("");
   const [openRun, setOpenRun] = useState<string | null>(null);
@@ -177,7 +177,7 @@ export function TaskDetail({ id, tick, onBack }: { id: string; tick: number; onB
     return () => window.removeEventListener("click", close);
   }, [menu]);
 
-  const back = <button class="back" onClick={onBack}><Icon name="left" size="s" />{t("收件箱", "Inbox")}</button>;
+  const back = <button class="back" onClick={onBack}><Icon name="left" size="s" />{backTo}</button>;
   if (!d) return <div>{back}{err && <div class="error">{err}</div>}</div>;
   const task = d.task;
   const pending = d.approvals.filter((a) => a.status === "pending");

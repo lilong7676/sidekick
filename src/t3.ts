@@ -246,17 +246,23 @@ export function busyThreads(listed: ListedThread[] | null): Set<string> {
   return new Set((listed ?? []).filter((th) => typeof th.threadId === "string" && (th.status === "running" || th.waitingForInput === true)).map((th) => th.threadId as string));
 }
 
+/** The triage thread, and those before it. */
+export function triageThreads(db: Database): Set<string> {
+  const ids = new Set((db.prepare("SELECT DISTINCT triage_thread FROM t3_triage").all() as Array<{ triage_thread: string }>).map((x) => x.triage_thread));
+  try {
+    const t = JSON.parse(getMeta(db, TRIAGE_META) ?? "null") as { id?: unknown } | null;
+    if (typeof t?.id === "string") ids.add(t.id);
+  } catch { /* no triage thread yet */ }
+  return ids;
+}
+
 /**
  * The threads open in the project (`t3 thread list` leaves out archived ones; settled ones, subagent
  * threads and the triage threads are left out here), most lately active first; null when `t3` cannot list them.
  */
 function openThreads(db: Database, listed: ListedThread[] | null): OpenThread[] | null {
   if (!listed) return null;
-  const triage = new Set((db.prepare("SELECT DISTINCT triage_thread FROM t3_triage").all() as Array<{ triage_thread: string }>).map((x) => x.triage_thread));
-  try {
-    const t = JSON.parse(getMeta(db, TRIAGE_META) ?? "null") as { id?: unknown } | null;
-    if (typeof t?.id === "string") triage.add(t.id);
-  } catch { /* no triage thread yet */ }
+  const triage = triageThreads(db);
   const held = new Map<string, string[]>();
   for (const row of db.prepare("SELECT conversation, thread_id FROM t3_threads ORDER BY sent_at DESC").all() as T3ThreadRow[]) {
     held.set(row.thread_id, [...(held.get(row.thread_id) ?? []), row.conversation]);

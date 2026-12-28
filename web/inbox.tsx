@@ -27,7 +27,7 @@ const handoffLook = (h: Handoff): { label: string; tone: string; live?: boolean 
 /** "Ann Lee (ENG)" → "Ann Lee": the role is in Slack's display name, not needed on a card. */
 const bare = (name: string) => name.replace(/\s*[（(].*$/, "") || name;
 
-function HandoffCard({ h, names, onOpen }: { h: Handoff; names: Map<string, string>; onOpen: (task: string) => void }) {
+export function HandoffCard({ h, names, onOpen }: { h: Handoff; names: Map<string, string>; onOpen: (task: string) => void }) {
   const look = handoffLook(h);
   const name = h.source === "linear" ? h.where ?? "Linear" : bare(h.who ?? "?");
   const last = h.replies.at(-1);
@@ -63,7 +63,7 @@ function HandoffCard({ h, names, onOpen }: { h: Handoff; names: Map<string, stri
   );
 }
 
-function TaskCard({ task, approvals, names, onOpen, onDone }: { task: Task; approvals: Approval[]; names: Map<string, string>; onOpen: () => void; onDone: () => void }) {
+export function TaskCard({ task, approvals, names, onOpen, onDone }: { task: Task; approvals: Approval[]; names: Map<string, string>; onOpen: () => void; onDone: () => void }) {
   const who = senderOf(task.title);
   const msg = who ? task.title.replace(/^.{1,40}?[：:]\s*/, "") : task.title;
   const pending = approvals.filter((a) => a.status === "pending");
@@ -96,7 +96,7 @@ const STARTED_KEY = "sidekick-started-dismissed";
  * The few things a new install needs, ticked off from the same checks the diagnosis runs, so there is
  * nothing to remember: it goes away once they all pass, or when dismissed.
  */
-function GettingStarted({ doctorAt, linearOn, onPersona, onLinear }: { doctorAt?: number; linearOn: boolean; onPersona: () => void; onLinear: () => void }) {
+export function GettingStarted({ doctorAt, linearOn, onPersona, onLinear }: { doctorAt?: number; linearOn: boolean; onPersona: () => void; onLinear: () => void }) {
   const [checks, setChecks] = useState<Check[] | null>(null);
   const [dismissed, setDismissed] = useState(() => { try { return localStorage.getItem(STARTED_KEY) === "1"; } catch { return false; } });
   const login = useSlackLogin();
@@ -140,7 +140,7 @@ function GettingStarted({ doctorAt, linearOn, onPersona, onLinear }: { doctorAt?
   );
 }
 
-function Composer({ onSent }: { onSent: (id: string) => void }) {
+export function Composer({ onSent, focus }: { onSent: (id: string) => void; focus?: boolean }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
@@ -164,6 +164,7 @@ function Composer({ onSent }: { onSent: (id: string) => void }) {
         <Icon name="spark" size="s" />
         <textarea
           rows={text.includes("\n") ? 3 : 1}
+          autoFocus={focus}
           placeholder={t("派活：一句话或一个链接，⌘↩ 发送", "Give it a task: a sentence or a link, ⌘↩ to send")}
           value={text}
           onInput={(e) => setText((e.target as HTMLTextAreaElement).value)}
@@ -176,7 +177,7 @@ function Composer({ onSent }: { onSent: (id: string) => void }) {
   );
 }
 
-function Banners({ state, onDoctor, onAbout }: { state: State | null; onDoctor: () => void; onAbout: () => void }) {
+export function Banners({ state, onDoctor, onAbout }: { state: State | null; onDoctor: () => void; onAbout: () => void }) {
   const d = state?.doctor;
   return (
     <>

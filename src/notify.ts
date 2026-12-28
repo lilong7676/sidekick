@@ -5,7 +5,8 @@
 import type { Database } from "bun:sqlite";
 import { execFileSync } from "node:child_process";
 import type { ReplyNotes } from "./approvals.ts";
-import type { ApprovalRow, EventRow, TaskRow } from "./db.ts";
+import type { Ask } from "./board.ts";
+import { type ApprovalRow, type EventRow, getMeta, setMeta, type TaskRow } from "./db.ts";
 import { t } from "./i18n.ts";
 import { cachedMe, dmSelf, permalink } from "./slack.ts";
 import { clip, log } from "./util.ts";
@@ -16,9 +17,9 @@ export function notifyLocal(title: string, message: string): void {
 }
 
 function macos(title: string, message: string): void {
-  const esc = (s: string) => s.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
   try {
-    execFileSync("osascript", ["-e", `display notification "${esc(message)}" with title "${esc(title)}" sound name "Ping"`]);
+    // As arguments, not in the script: what they say comes from messages and sessions.
+    execFileSync("osascript", ["-e", "on run argv", "-e", 'display notification (item 2 of argv) with title (item 1 of argv) sound name "Ping"', "-e", "end run", "--", title, message]);
   } catch {
     // No GUI session (e.g. over ssh): not worth failing for.
   }
@@ -92,6 +93,22 @@ export function approvalLine(a: Pick<ApprovalRow, "kind" | "payload">, title: st
     : "";
   return `${t(`待你回复 · ${title}`, `Reply to approve · ${title}`)}\n> ${clip(p.text, 120).replace(/\n/g, "\n> ")}${more}\n${how}${link ? `\n${link}` : ""}`;
 }
+
+/**
+ * New questions on the board (board.ts asks), in one banner however many; each is told of once. `show` false
+ * only marks them: the menu bar app is open and shows its own (Notifier.swift), or notifications are off.
+ */
+export function notifyAsks(db: Database, asks: Ask[], show: boolean): void {
+  const told = JSON.parse(getMeta(db, ASKS_META) ?? "[]") as string[];
+  const fresh = asks.filter((a) => !told.includes(a.id));
+  if (!fresh.length) return;
+  setMeta(db, ASKS_META, JSON.stringify([...told, ...fresh.map((a) => a.id)].slice(-500)));
+  if (!show) return;
+  if (fresh.length === 1) macos(t(`等你定：${fresh[0].title}`, `Your call: ${fresh[0].title}`), fresh[0].text);
+  else macos(t(`${fresh.length} 件事等你定`, `${fresh.length} things wait for you`), fresh.slice(0, 3).map((a) => a.text).join("\n"));
+}
+/** meta: ids of the asks I was told of, the latest 500. */
+const ASKS_META = "board.told";
 
 export async function notifyPending(db: Database, channels: { macos: boolean; slack: boolean }): Promise<void> {
   const lines: string[] = [];

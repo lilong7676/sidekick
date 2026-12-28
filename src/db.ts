@@ -164,6 +164,84 @@ export interface LinearEventRow {
   user_name: string | null;
 }
 
+/**
+ * The board (board.ts): a work session as its source last listed it, and what the last reading of it
+ * found (board-read.ts).
+ */
+export interface BoardSessionRow {
+  id: string;
+  /** Which adapter it came from (board.ts BoardSource); "t3" is the only one. */
+  source: string;
+  title: string;
+  /** The group it is in at the source, if any: sessions of one group are one card. */
+  group_id: string | null;
+  group_name: string | null;
+  /** running, stopped, failed, or waiting (for an answer only its own app can take). */
+  state: string;
+  /** Its latest turn: a new value means something was said since. */
+  turn: string | null;
+  link: string | null;
+  updated_at: number | null;
+  settled_at: number | null;
+  snoozed: number;
+  /** The source no longer lists it (archived, deleted): kept for the answers already given, not shown. */
+  gone: number;
+  /** The last turn read, and when. */
+  read_turn: string | null;
+  read_at: number | null;
+  /** Where the matter stands in a sentence, whom it waits for (JSON [{who, what}]), what comes next by itself. */
+  summary: string | null;
+  waiting: string | null;
+  next: string | null;
+}
+
+/** A question a session asked me (board-read.ts), my answer, and its way back to the session (board.ts). */
+export interface BoardQuestionRow {
+  id: string;
+  session: string;
+  question: string;
+  /** JSON array: the first is what the session suggests. */
+  options: string;
+  kind: string;
+  /** 0: asked in passing, nothing waits for it, so it does not count as waiting for me. */
+  stalled: number;
+  /** The session's own words, found in what it said. */
+  quote: string;
+  due: string | null;
+  /** When it was asked, or first seen; null when a first reading could not tell. */
+  asked_at: number | null;
+  created_at: number;
+  updated_at: number;
+  /**
+   * open; answered (goes out at send_at); sending; sent; failed (error says why, I can retry);
+   * closed (the conversation answered it: closed_why, evidence); dropped (I took it off the board).
+   */
+  status: string;
+  closed_why: string | null;
+  evidence: string | null;
+  /** What the session suggested when I answered, and what I chose: kept to compare them later. */
+  suggested: string | null;
+  answer: string | null;
+  answered_at: number | null;
+  send_at: number | null;
+  sent_at: number | null;
+  tries: number;
+  /** Why it has not gone yet: down (T3 is closed), waiting (the session waits for another answer), running (making sure the last try did not go through). */
+  hold: string | null;
+  error: string | null;
+}
+
+/** One reading of sessions by the model (board-read.ts), for `sidekick doctor`. */
+export interface BoardReadRow {
+  id: number;
+  at: number;
+  ms: number;
+  card: string;
+  calls: number;
+  cost_usd: number;
+  error: string | null;
+}
+
 export interface TaskRow {
   id: string;
   source: string;
@@ -400,6 +478,63 @@ export function openDb(stateDir: string): Database {
     );
     CREATE INDEX IF NOT EXISTS idx_linear_events_open ON linear_events(done_at, id);
     CREATE INDEX IF NOT EXISTS idx_linear_events_session ON linear_events(session_id, id);
+
+    CREATE TABLE IF NOT EXISTS board_sessions (
+      id         TEXT PRIMARY KEY,
+      source     TEXT NOT NULL,
+      title      TEXT NOT NULL,
+      group_id   TEXT,
+      group_name TEXT,
+      state      TEXT NOT NULL,
+      turn       TEXT,
+      link       TEXT,
+      updated_at INTEGER,
+      settled_at INTEGER,
+      snoozed    INTEGER NOT NULL DEFAULT 0,
+      gone       INTEGER NOT NULL DEFAULT 0,
+      read_turn  TEXT,
+      read_at    INTEGER,
+      summary    TEXT,
+      waiting    TEXT,
+      next       TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS board_questions (
+      id          TEXT PRIMARY KEY,
+      session     TEXT NOT NULL,
+      question    TEXT NOT NULL,
+      options     TEXT NOT NULL,
+      kind        TEXT NOT NULL,
+      stalled     INTEGER NOT NULL,
+      quote       TEXT NOT NULL,
+      due         TEXT,
+      asked_at    INTEGER,
+      created_at  INTEGER NOT NULL,
+      updated_at  INTEGER NOT NULL,
+      status      TEXT NOT NULL DEFAULT 'open',
+      closed_why  TEXT,
+      evidence    TEXT,
+      suggested   TEXT,
+      answer      TEXT,
+      answered_at INTEGER,
+      send_at     INTEGER,
+      sent_at     INTEGER,
+      tries       INTEGER NOT NULL DEFAULT 0,
+      hold        TEXT,
+      error       TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_board_questions_status ON board_questions(status, session);
+
+    CREATE TABLE IF NOT EXISTS board_reads (
+      id       INTEGER PRIMARY KEY AUTOINCREMENT,
+      at       INTEGER NOT NULL,
+      ms       INTEGER NOT NULL,
+      card     TEXT NOT NULL,
+      calls    INTEGER NOT NULL,
+      cost_usd REAL NOT NULL,
+      error    TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_board_reads_card ON board_reads(card, id);
   `);
   const eventColumns = (db.prepare("PRAGMA table_info(events)").all() as Array<{ name: string }>).map((c) => c.name);
   if (!eventColumns.includes("delivered_at")) db.exec("ALTER TABLE events ADD COLUMN delivered_at INTEGER");

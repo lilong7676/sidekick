@@ -2,20 +2,26 @@ import Foundation
 import UserNotifications
 
 /// Native notifications with buttons: approve or deny (with an optional note), or carry on in Claude,
-/// without opening the panel. Each approval, needs-me / failed task and deleted draft is announced once.
+/// without opening the panel. Each approval, needs-me / failed task, deleted draft and question on the
+/// board is announced once.
 final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     static let approve = "SK_APPROVE"
     static let deny = "SK_DENY"
     static let continueInClaude = "SK_CONTINUE"
     private let client: DaemonClient
-    private let onOpenTask: (String) -> Void
+    /// Opens the panel, on this task if the notification was about one.
+    private let onOpen: (String?) -> Void
     private let seenKey = "sidekick.notified"
     private var seen: Set<String>
+    /// The board's questions announced, the latest last.
+    private let askedKey = "sidekick.asked"
+    private var asked: [String]
 
-    init(client: DaemonClient, onOpenTask: @escaping (String) -> Void) {
+    init(client: DaemonClient, onOpen: @escaping (String?) -> Void) {
         self.client = client
-        self.onOpenTask = onOpenTask
+        self.onOpen = onOpen
         self.seen = Set(UserDefaults.standard.stringArray(forKey: seenKey) ?? [])
+        self.asked = UserDefaults.standard.stringArray(forKey: askedKey) ?? []
         super.init()
         let center = UNUserNotificationCenter.current()
         center.delegate = self
@@ -76,6 +82,25 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
+    /// New questions on the board, in one notification however many. A click opens the panel.
+    func announce(asks: [BoardAsk], show: Bool) {
+        let fresh = asks.filter { !asked.contains($0.id) }
+        guard let first = fresh.first else { return }
+        asked = Array((asked + fresh.map(\.id)).suffix(500))
+        UserDefaults.standard.set(asked, forKey: askedKey)
+        let c = UNMutableNotificationContent()
+        if fresh.count == 1 {
+            c.title = L("等你定", "Your call")
+            c.subtitle = first.title
+            c.body = first.text
+        } else {
+            c.title = L("\(fresh.count) 件事等你定", "\(fresh.count) things wait for you")
+            c.body = fresh.prefix(3).map(\.text).joined(separator: "\n")
+        }
+        c.sound = .default
+        if show { post(c, id: "b-\(first.id)") }
+    }
+
     private func post(_ content: UNNotificationContent, id: String) {
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) { error in
             if let error { NSLog("sidekick: notification failed: \(error)") }
@@ -111,7 +136,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             }
         } catch {
             NSLog("sidekick: continue in Claude failed: \(error)")
-            await MainActor.run { self.onOpenTask(taskId) }
+            await MainActor.run { self.onOpen(taskId) }
         }
     }
 
@@ -128,7 +153,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         case Self.continueInClaude:
             if let taskId { Task { await self.carryOn(taskId) } }
         default:
-            if let taskId { DispatchQueue.main.async { self.onOpenTask(taskId) } }
+            DispatchQueue.main.async { self.onOpen(taskId) }
         }
         done()
     }

@@ -16,7 +16,7 @@ const LINEAR_CHECKS = ["linear-app", "relay", "linear-projects"];
 const handlerHint = (h: string) => ({
   sidekick: t("sidekick 自己起草，回复在收件箱等你批。", "sidekick drafts replies itself; they wait in the inbox for you."),
   desktop: t("Claude 桌面 app 的 Slack inbox 会话接（在那边说「开 Slack inbox」），这里不出审批卡。", "A Slack inbox session in the Claude desktop app takes them (say \"开 Slack inbox\" there); no approval cards here."),
-  t3: t("T3 Code 里的分诊会话接，再分给处理的会话；T3 没开时消息先攒着。这里不出审批卡。", "A triage thread in T3 Code takes them and hands them on; while T3 is closed they are kept. No approval cards here."),
+  t3: t("T3 Code 里的分诊会话接，再分给处理的会话；T3 没开时消息先攒着。收件箱会换成看板，会话等你定的事都在那里。", "A triage thread in T3 Code takes them and hands them on; while T3 is closed they are kept. The inbox becomes a board of what your threads wait for you on."),
 } as Record<string, string>)[h] ?? "";
 
 function Pillish({ tone, children, live }: { tone: string; children: ComponentChildren; live?: boolean }) {

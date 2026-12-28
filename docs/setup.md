@@ -87,6 +87,7 @@ Leave `handler` at `sidekick` unless the person asks otherwise. To change it: Co
 
 - **desktop**: the person opens a Claude desktop app session in the workspace and says 「开 Slack inbox」 (or "start the Slack inbox"); the skill `slack-desk` takes it from there.
 - **t3**: install [T3 Code](https://t3.codes), open it once (it installs `~/.t3/bin/t3`), and add the workspace as a project: `~/.t3/bin/t3 project add <workspace>`. T3 Code must be running for messages to go out; they wait until it is.
+  The panel's inbox becomes a board of the workspace's threads: waiting for you, under way, waiting for others. Threads in one T3 group are one card. For a group that only collects unrelated threads, add its name to `boardMiscGroups` in `settings.json` (default `["Slack"]`), so each of its threads gets a card. The board reads threads with Sonnet on the person's own plan; `sidekick doctor` shows how often and what it cost.
 
 ## 6. Check
 
