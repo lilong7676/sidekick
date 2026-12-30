@@ -225,16 +225,19 @@ export function triageTurn(items: TriageItem[], open: OpenThread[] | null, turn:
 
 export interface ListedThread { threadId?: unknown; title?: unknown; updatedAt?: unknown; pinned?: unknown; settled?: unknown; parentThreadId?: unknown; status?: unknown; waitingForInput?: unknown }
 
-/** The project's threads as `t3 thread list` gives them (not archived ones); null when it cannot. */
-export async function listThreads(exec: T3Exec, root: string): Promise<ListedThread[] | null> {
+/**
+ * The project's threads as `t3 thread list` gives them (not archived ones); null when it cannot. `odd` is
+ * told when the command did answer, with something that is no list of threads.
+ */
+export async function listThreads(exec: T3Exec, root: string, odd?: () => void): Promise<ListedThread[] | null> {
   const r = await exec(["thread", "list", "--project", root, "--json"]);
   if (r.code !== 0) return null;
   try {
     const listed: unknown = JSON.parse(r.stdout);
-    return Array.isArray(listed) ? (listed as ListedThread[]) : null;
-  } catch {
-    return null;
-  }
+    if (Array.isArray(listed)) return listed as ListedThread[];
+  } catch { /* not JSON */ }
+  odd?.();
+  return null;
 }
 
 /**

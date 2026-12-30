@@ -7,7 +7,8 @@
 //               odds and ends (settings boardMiscGroups), where each session is its own, as is a
 //               session in no group. Which card a session is on is worked out each time, never stored.
 //   questions   what a session asked me, found by a model in what was said (board-read.ts), kept in
-//               board_questions until I answer, the conversation does, or I take it off the board.
+//               board_questions until I answer, the conversation does, or I take it off the board. One I
+//               put off (「晚点再说」) stays open and is off the board until the next morning (putOff).
 //   answers     what I click goes back to the session that asked, as a message from me. It waits UNDO_MS
 //               first, on the ledger: a daemon restart neither loses it nor sends it twice (sendAnswers).
 //
@@ -57,7 +58,10 @@ export interface BoardSource {
   name: string;
   /** The sessions I work with, finished ones too; null when the source cannot be asked now. */
   list(): Promise<BoardSession[] | null>;
-  /** The latest things said, oldest first, of a session's own words only each turn's last; null when it cannot be asked. */
+  /**
+   * The latest things said, oldest first, of a session's own words only each turn's last; null when it cannot
+   * be asked. Throws when it answered with what cannot be made out: that is not a session that said nothing.
+   */
   messages(session: string): Promise<BoardMessage[] | null>;
   send(session: string, text: string): Promise<SendResult>;
 }
@@ -145,6 +149,9 @@ export interface CardQuestion {
 /** An answer I gave that is on its way or went out after the last reading. `hold`: why it is still here; `undoable`: none of it can have arrived. */
 export interface CardAnswer { id: string; question: string; answer: string; sent: boolean; hold: string | null; undoable: boolean }
 
+/** A question I put off: not among `questions` until the next morning, unless I have it back before. */
+export interface CardLater { id: string; question: string }
+
 export interface MatterCard {
   type: "matter";
   key: string;
@@ -153,6 +160,7 @@ export interface MatterCard {
   /** Asked in passing: shown with the background, waits for nothing. */
   asides: string[];
   answers: CardAnswer[];
+  later: CardLater[];
   sessions: Array<{ id: string; title: string; state: SessionState; link: string | null }>;
   summary: string | null;
   waiting: Waiting[];
@@ -173,8 +181,10 @@ const optionsOf = (q: BoardQuestionRow) => JSON.parse(q.options) as string[];
 function matterCard(db: Database, m: Matter, now: number): { card: MatterCard; column: keyof BoardColumns } {
   const read = lastRead(m);
   const rows = questionsOf(db, m, ["open", "answered", "sending", "sent", "failed"]);
+  /** Put off, and not due back yet: the card stands where it would without the question. */
+  const later = (q: BoardQuestionRow) => q.status === "open" && (q.later_until ?? 0) > now;
   /** Still mine to deal with: not answered, or my answer can be taken back, or it did not go through. */
-  const mine = (q: BoardQuestionRow) => q.stalled === 1 && (q.status === "open" || q.status === "failed" || (q.status === "answered" && q.send_at! > now));
+  const mine = (q: BoardQuestionRow) => q.stalled === 1 && !later(q) && (q.status === "open" || q.status === "failed" || (q.status === "answered" && q.send_at! > now));
   const unread = new Set(m.sessions.filter((s) => s.turn !== s.read_turn).map((s) => s.id));
   const questions = rows.filter(mine).map((q): CardQuestion => ({
     id: q.id, question: q.question, options: optionsOf(q), kind: q.kind, due: q.due, askedAt: q.asked_at,
@@ -188,6 +198,7 @@ function matterCard(db: Database, m: Matter, now: number): { card: MatterCard; c
   const waiting = waitingOf(read);
   const card: MatterCard = {
     type: "matter", key: m.key, title: m.title, questions, answers,
+    later: rows.filter((q) => q.stalled === 1 && later(q)).map((q) => ({ id: q.id, question: q.question })),
     asides: rows.filter((q) => q.stalled === 0 && q.status === "open").map((q) => q.question),
     sessions: m.sessions.map((s) => ({ id: s.id, title: s.title, state: s.state as SessionState, link: s.link })).reverse(),
     summary: read?.summary ?? null, waiting, next: read?.next ?? null,
@@ -205,7 +216,7 @@ function doneCards(db: Database, miscGroups: string[], open: Matter[], now: numb
   const going = new Set(open.map((m) => m.key));
   return matters(settled, miscGroups).filter((m) => !going.has(m.key)).map((m) => ({
     ...matterCard(db, m, now).card,
-    questions: [], asides: [], answers: [],
+    questions: [], asides: [], answers: [], later: [],
     at: Math.max(...m.sessions.map((s) => s.settled_at!)),
     unanswered: questionsOf(db, m, ["open", "failed"]).filter((q) => q.stalled === 1).length,
   }));
@@ -261,10 +272,15 @@ export function boardColumns(db: Database, o: { miscGroups: string[]; threads: M
 /** Something new that waits for me: one notification per round, however many (board-run.ts, Notifier.swift). */
 export interface Ask { id: string; title: string; text: string }
 
-/** What waits for me on the matters. An id stands for one thing to tell me: an answer that failed is another. */
+/**
+ * What waits for me on the matters. An id stands for one thing to tell me: an answer that failed is another.
+ * A question I ever put off is not among them, now or once it is back: I have seen it, whether or not I
+ * was told of it before (a reading was under way, the menu bar app was closed). One that has come to ask
+ * something else since is as if never put off (board-read.ts applyUpdate).
+ */
 export function asks(db: Database, miscGroups: string[]): Ask[] {
   return openMatters(db, miscGroups).flatMap((m) => [
-    ...questionsOf(db, m, ["open", "failed"]).filter((q) => q.stalled === 1).map((q) => (q.status === "failed"
+    ...questionsOf(db, m, ["open", "failed"]).filter((q) => q.stalled === 1 && (q.status === "failed" || q.later_until === null)).map((q) => (q.status === "failed"
       ? { id: `${q.id}:failed:${q.tries}`, title: m.title, text: q.tries > 0 ? t(`不确定你的答案发到没有：${q.answer}`, `Your answer may not have arrived: ${q.answer}`) : t(`你的答案没发出去：${q.answer}`, `Your answer did not go out: ${q.answer}`) }
       : { id: q.id, title: m.title, text: q.question })),
     ...m.sessions.filter((s) => s.state === "waiting").map((s) => ({ id: `${s.id}:${s.turn}`, title: m.title, text: t("会话在等你回答", "The session is waiting for your answer") })),
@@ -315,17 +331,43 @@ export function dropQuestion(db: Database, id: string, now = Date.now()): void {
   change(db, id, ["open", "failed"], { status: "dropped" }, now, isAnswered());
 }
 
+/** The hour a question put off comes back, here: not midnight, when someone still at work would get it straight back. */
+const LATER_HOUR = 5;
+
+/** The next time it is LATER_HOUR o'clock here. */
+export function nextMorning(now: number): number {
+  const d = new Date(now);
+  d.setHours(LATER_HOUR, 0, 0, 0);
+  if (d.getTime() <= now) d.setDate(d.getDate() + 1);
+  return d.getTime();
+}
+
+/**
+ * 「晚点再说」: off the board until the next morning, the session not told. It stays open: readings go on
+ * showing it to the model, so an answer I give in the session closes it and it never comes back.
+ */
+export function putOff(db: Database, id: string, now = Date.now()): void {
+  change(db, id, ["open"], { later_until: nextMorning(now) }, now, isAnswered());
+}
+
+/** Have a question I put off back on the board now. */
+export function bringBack(db: Database, id: string, now = Date.now()): void {
+  change(db, id, ["open"], { later_until: now }, now, isAnswered());
+}
+
 /** How a message from the board names its question: how the board finds it again in the session (sendAnswers, board-t3.ts). */
 export const answerMark = (id: string) => `Sidekick 看板 ${id}`;
 const words = (s: string) => s.replace(/\s+/g, " ").trim();
 /**
- * Whether this message in the session is the answer the ledger holds: the whole message, as this program
- * would send it. Anyone could write the mark, and an earlier answer to the same question carries it too.
+ * The question this message in the session answers, as the ledger holds its answer: the whole message, as
+ * this program would send it. Anyone could write the mark, and an earlier answer to the same question
+ * carries it too. Null when it is no such message. Which question matters: a session gets an answer for
+ * each thing it asked, and one that arrived says nothing of another (sendAnswers).
  */
-export function answeredIn(db: Database, session: string, text: string): boolean {
+export function answeredQuestion(db: Database, session: string, text: string): string | null {
   const id = /Sidekick 看板 (q_[a-z0-9]+)）\s*$/.exec(text)?.[1];
   const q = id ? getQuestion(db, id) : null;
-  return q !== null && q.session === session && q.answer !== null && words(text) === words(answerMessage(q));
+  return q && q.session === session && q.answer !== null && words(text) === words(answerMessage(q)) ? q.id : null;
 }
 
 /** Fill a template's {{NAMES}} in one pass, so text that itself holds a {{NAME}} stays as it is. */
@@ -376,9 +418,9 @@ export async function sendAnswers(db: Database, source: BoardSource, clock: () =
     else {
       if (q.tries > 0) {
         if (s.state === "running") { hold(q, "running"); continue; }
-        const said = await source.messages(q.session);
+        const said = await source.messages(q.session).catch(() => null); // not made out: no telling either
         if (!said) { hold(q, "down"); continue; }
-        if (said.some((m) => m.who !== "session" && answeredIn(db, q.session, m.text))) { sent(q); continue; }
+        if (said.some((m) => m.who !== "session" && answeredQuestion(db, q.session, m.text) === q.id)) { sent(q); continue; }
       }
       // Taken here, in one step: an undo that came meanwhile wins, and a restart from now on finds it marked.
       const taken = db.prepare("UPDATE board_questions SET status = 'sending', tries = tries + 1, hold = NULL, updated_at = ? WHERE id = ? AND status = 'answered' AND answer = ? AND send_at <= ?")

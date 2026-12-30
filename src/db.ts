@@ -229,6 +229,12 @@ export interface BoardQuestionRow {
   /** Why it has not gone yet: down (T3 is closed), waiting (the session waits for another answer), running (making sure the last try did not go through). */
   hold: string | null;
   error: string | null;
+  /**
+   * 「晚点再说」: off the board until then, still open (board.ts putOff). Null: never put off. Once set it
+   * stays set, as its coming back is no news to me (board.ts asks), unless the question comes to ask
+   * something else: that one I have not put off (board-read.ts applyUpdate).
+   */
+  later_until: number | null;
 }
 
 /** One reading of sessions by the model (board-read.ts), for `sidekick doctor`. */
@@ -521,7 +527,8 @@ export function openDb(stateDir: string): Database {
       sent_at     INTEGER,
       tries       INTEGER NOT NULL DEFAULT 0,
       hold        TEXT,
-      error       TEXT
+      error       TEXT,
+      later_until INTEGER
     );
     CREATE INDEX IF NOT EXISTS idx_board_questions_status ON board_questions(status, session);
 
@@ -553,6 +560,8 @@ export function openDb(stateDir: string): Database {
   for (const col of ["issue_key", "issue_title", "issue_url", "user_name"]) {
     if (!linearColumns.includes(col)) db.exec(`ALTER TABLE linear_events ADD COLUMN ${col} TEXT`);
   }
+  const questionColumns = (db.prepare("PRAGMA table_info(board_questions)").all() as Array<{ name: string }>).map((c) => c.name);
+  if (!questionColumns.includes("later_until")) db.exec("ALTER TABLE board_questions ADD COLUMN later_until INTEGER");
   return db;
 }
 
