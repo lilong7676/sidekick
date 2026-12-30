@@ -6,6 +6,7 @@ import type { Database } from "bun:sqlite";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Profile } from "./config.ts";
+import { t3Unknown } from "./board-t3.ts";
 import { claimedThreads, inboxWaiting } from "./desk.ts";
 import { T3_CLI, t3Status, TRIAGE_META } from "./t3.ts";
 import { LINEAR_FILE, linearAccess, linearApi, type LinearApi, linearOn, type LinearStatus, loadLinearStore, RENEW_MS } from "./linear.ts";
@@ -399,9 +400,33 @@ export function triageCheck(db: Database | null, now: number): Body {
   };
 }
 
-/** handler t3: how often sessions were read for the board in the last day, what that cost, and whether it works (board-read.ts). */
+/**
+ * handler t3: how often sessions were read for the board in the last day, what that cost, and whether it
+ * works (board-read.ts). First of all whether T3's output is still what the board knows: when it is not,
+ * the board stands as it was and shows nothing new, and the reason is not one of the model's (board-t3.ts).
+ */
 export function boardCheck(db: Database | null, now: number): Body {
   if (!db) return { status: "ok", detail: t("账本打不开，看不了", "The ledger did not open") };
+  const unknown = t3Unknown(db, now);
+  if (unknown.threads || unknown.messages) {
+    const upgrade = t("多半是 T3 Code 升级后 t3 命令的输出变了", "Most likely the t3 command's output changed with a T3 Code upgrade");
+    return {
+      status: "warn",
+      detail: unknown.threads
+        ? t(
+            `T3 Code 列出的会话，看板一个都认不出，所以停在认不出之前的样子。${upgrade}`,
+            `The board can make out none of the threads T3 Code lists, so it stands as it was before. ${upgrade}`,
+          )
+        : t(
+            `读会话时，T3 Code 给的消息看板一条都认不出，这些会话新说的话读不了。${upgrade}`,
+            `Reading a session, the board could make out none of the messages T3 Code gave, so what these sessions said since stays unread. ${upgrade}`,
+          ),
+      fix: t(
+        "升级 Sidekick；已经是最新版，就是它还没跟上 T3 Code 的新输出。这期间会话新问的事不会出现在看板上，以 T3 Code 里的会话为准。能认出来以后，这一项自己恢复，没读的会补读",
+        "Upgrade Sidekick; if it is the latest, it has not caught up with T3 Code's new output yet. Until then what sessions newly ask does not show on the board: go by the threads in T3 Code. Once the board can make them out again this item clears by itself, and what was left unread is read",
+      ),
+    };
+  }
   const r = db.prepare("SELECT COUNT(*) reads, COALESCE(SUM(calls), 0) calls, COALESCE(SUM(cost_usd), 0) cost, COUNT(error) failed FROM board_reads WHERE at > ?")
     .get(now - 24 * 3600_000) as { reads: number; calls: number; cost: number; failed: number };
   const last = db.prepare("SELECT at, error FROM board_reads ORDER BY id DESC LIMIT 1").get() as { at: number; error: string | null } | null;

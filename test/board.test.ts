@@ -1,15 +1,16 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { decide, processDecisions } from "../src/approvals.ts";
 import {
-  addQuestion, answerMark, answerMessage, answerQuestion, asks, BoardConflict, type BoardMessage, type BoardSession, type BoardSource, boardColumns, dropQuestion,
-  getQuestion, keepSessions, type MatterCard, openMatters, questionsOf, recoverSends, retryAnswer, sendAnswers, type SendResult, undoAnswer, UNDO_MS,
+  addQuestion, answerMark, answerMessage, answerQuestion, asks, BoardConflict, type BoardMessage, type BoardSession, type BoardSource, boardColumns, bringBack, dropQuestion,
+  getQuestion, keepSessions, type MatterCard, nextMorning, openMatters, putOff, questionsOf, recoverSends, retryAnswer, sendAnswers, type SendResult, undoAnswer, UNDO_MS,
 } from "../src/board.ts";
 import { applyUpdate, type AskModel, askChecked, chunks, cues, dueMatters, newlySaid, parseUpdate, QUIET_MS, quoted, readDue, RETRY_MS, shortDate } from "../src/board-read.ts";
 import { Board } from "../src/board-run.ts";
-import { t3Source, toMessages, toSession } from "../src/board-t3.ts";
+import { t3Source, t3Unknown, toMessages, toSession } from "../src/board-t3.ts";
 import type { Profile } from "../src/config.ts";
 import { type BoardReadRow, type BoardSessionRow, getMeta, getTask, openDb, setMeta } from "../src/db.ts";
 import { boardCheck } from "../src/doctor.ts";
@@ -283,6 +284,23 @@ describe("reading", () => {
     expect(boardCheck(db, NOW + RETRY_MS)).toMatchObject({ status: "ok", detail: expect.stringContaining("$0.05") });
   });
 
+  test("messages that cannot be made out: a reading that failed, the turn stays unread, and it is read once they can be", async () => {
+    const db = freshDb();
+    const f = fakeSource([session("s1")]);
+    keepSessions(db, "fake", f.sessions, NOW);
+    f.said.set("s1", [{ who: "session", turn: "r1", text: "Shall I ship it now?" }]);
+    const messages = f.source.messages;
+    f.source.messages = async () => { throw new Error("none made out"); };
+    const ask = reply({ new: [{ question: "Ship it now?", quote: "Shall I ship it now?" }] });
+    expect(await readDue(db, f.source, [], ask, () => NOW)).toBe(1);
+    expect(reads(db)).toMatchObject([{ calls: 0, error: "none made out" }]);
+    expect(row(db, "s1").read_turn).toBeNull(); // not a turn that said nothing
+    expect(dueMatters(db, [], NOW + MIN)).toEqual([]); // nor asked again at every pass
+    f.source.messages = messages;
+    await readDue(db, f.source, [], ask, () => NOW + RETRY_MS);
+    expect(column(db, NOW + RETRY_MS).me).toMatchObject([{ questions: [{ question: "Ship it now?" }] }]);
+  });
+
   test("the source closed: nothing is recorded, the next pass reads it", async () => {
     const db = freshDb();
     const f = fakeSource([session("s1")]);
@@ -371,6 +389,50 @@ describe("my answers", () => {
       expect(await send(NOW + 2 * MIN)).toMatchObject({ sent: 1 });
       expect(f.sent).toHaveLength(arrived ? 0 : 1);
     }
+  });
+
+  test("another answer the session did get does not pass for the one whose arrival is in doubt", async () => {
+    const { db, f, id, send } = setup();
+    answerQuestion(db, id, "Ship", NOW);
+    await send(NOW + MIN);
+    expect(f.sent).toHaveLength(1);
+    // The daemon stopped while the answer to a second question was being sent, and that one never got there.
+    const second = question(db, { question: "Tell the team?", quote: "Shall I tell the team?" });
+    answerQuestion(db, second, "Wait", NOW + 2 * MIN);
+    db.prepare("UPDATE board_questions SET status = 'sending', tries = 1 WHERE id = ?").run(second);
+    recoverSends(db, NOW + 3 * MIN);
+    expect(await send(NOW + 4 * MIN)).toMatchObject({ sent: 1 });
+    expect(f.sent.map((m) => m.text)).toEqual([id, second].map((q) => answerMessage(getQuestion(db, q)!)));
+    // Nor for one sent again after a try that was lost.
+    const third = question(db, { question: "Tag it?", quote: "Shall I tag it?" });
+    f.state.result = { ok: false, down: false, error: "timed out" };
+    f.state.arrives = false;
+    answerQuestion(db, third, "Tag", NOW + 5 * MIN);
+    expect(await send(NOW + 6 * MIN)).toMatchObject({ failed: 1 });
+    f.state.result = { ok: true };
+    f.state.arrives = true;
+    retryAnswer(db, third, NOW + 7 * MIN);
+    expect(await send(NOW + 7 * MIN)).toMatchObject({ sent: 1 });
+    expect(f.said.get("s1")!.map((m) => m.text)).toEqual([id, second, third].map((q) => answerMessage(getQuestion(db, q)!)));
+  });
+
+  test("messages that cannot be made out: no telling whether it arrived, so it waits, and the answers after it go out", async () => {
+    const db = freshDb();
+    const f = fakeSource([session("s1"), session("s2")]);
+    keepSessions(db, "fake", f.sessions, NOW);
+    const first = question(db);
+    const second = question(db, { session: "s2" });
+    answerQuestion(db, first, "Ship", NOW);
+    answerQuestion(db, second, "Ship", NOW + 1);
+    db.prepare("UPDATE board_questions SET tries = 1 WHERE id = ?").run(first); // tried before a restart
+    const messages = f.source.messages;
+    f.source.messages = async () => { throw new Error("none made out"); };
+    expect(await sendAnswers(db, f.source, () => NOW + MIN)).toEqual({ sent: 1, failed: 0, held: 1 });
+    expect(getQuestion(db, first)).toMatchObject({ status: "answered", hold: "down" });
+    expect(f.sent.map((m) => m.session)).toEqual(["s2"]);
+    f.source.messages = messages;
+    expect(await sendAnswers(db, f.source, () => NOW + 2 * MIN)).toMatchObject({ sent: 1 });
+    expect(f.sent.map((m) => m.session)).toEqual(["s2", "s1"]);
   });
 
   test("a first answer that did arrive does not pass for the one I changed it to", async () => {
@@ -502,6 +564,198 @@ describe("my answers", () => {
   });
 });
 
+describe("put off until tomorrow", () => {
+  const setup = (o: Partial<BoardSession> = {}) => {
+    const db = freshDb();
+    const f = fakeSource([session("s1", o)]);
+    keepSessions(db, "fake", f.sessions, NOW);
+    return { db, f, id: question(db), send: (now: number) => sendAnswers(db, f.source, () => now) };
+  };
+  const told = (db: Db) => JSON.parse(getMeta(db, "board.told") ?? "[]") as string[];
+  const waitsForAnn = (db: Db) => db.prepare("UPDATE board_sessions SET read_turn = turn, read_at = ?, waiting = ?").run(NOW - MIN, JSON.stringify([{ who: "Ann", what: "review" }]));
+
+  test("the next morning is the next 05:00 here, not midnight", () => {
+    const at = (day: number, hour: number, min = 0) => new Date(2026, 11, day, hour, min).getTime();
+    expect(nextMorning(at(18, 23, 30))).toBe(at(19, 5));
+    expect(nextMorning(at(18, 2))).toBe(at(18, 5)); // still at work past midnight: not back at 0:00, nor a day late
+    expect(nextMorning(at(18, 5))).toBe(at(19, 5));
+    expect(nextMorning(at(31, 14))).toBe(new Date(2027, 0, 1, 5).getTime());
+  });
+
+  test("off the board for today: not counted, not told of, the session not told, and still open", async () => {
+    const { db, f, id, send } = setup();
+    putOff(db, id, NOW);
+    expect(getQuestion(db, id)).toMatchObject({ status: "open", later_until: nextMorning(NOW) });
+    expect(column(db, NOW + MIN)).toMatchObject({ me: [], doing: [{ questions: [], later: [{ id, question: "Ship it now?" }] }], waiting: [] });
+    expect(asks(db, [])).toEqual([]);
+    notifyAsks(db, asks(db, []), false);
+    expect(told(db)).toEqual([]);
+    await send(NOW + MIN);
+    expect(f.sent).toEqual([]);
+  });
+
+  test("its card stands where it would without the question", () => {
+    // Waiting for someone else besides: that column.
+    const { db, id } = setup();
+    waitsForAnn(db);
+    expect(titles(column(db).me)).toEqual(["Session s1"]);
+    putOff(db, id, NOW);
+    expect(column(db, NOW + MIN)).toMatchObject({ me: [], doing: [], waiting: [{ later: [{ id }] }] });
+    // Another question of the card still waits for me: it stays, without the one put off.
+    const other = question(db, { question: "Which copy?" });
+    expect(column(db, NOW + MIN).me).toMatchObject([{ questions: [{ id: other }], later: [{ id }] }]);
+    expect(column(db, NOW + MIN).me[0]).toMatchObject({ questions: { length: 1 } });
+    expect(asks(db, []).map((a) => a.id)).toEqual([other]);
+  });
+
+  test("the next morning it is back as it was, and that is no news", () => {
+    const { db, id } = setup();
+    notifyAsks(db, asks(db, []), false);
+    expect(told(db)).toEqual([id]);
+    putOff(db, id, NOW);
+    const back = nextMorning(NOW);
+    expect(column(db, back - 1).me).toEqual([]);
+    expect(column(db, back)).toMatchObject({ me: [{ questions: [{ id, state: "open", askedAt: NOW - 10 * MIN }], later: [] }], doing: [] });
+    expect(asks(db, [])).toEqual([]);
+  });
+
+  test("nor is it news when nobody was told of it before it was put off", () => {
+    // Found by a reading still under way (asks are held back until it ends), or while the menu bar app was closed.
+    const { db, id } = setup();
+    putOff(db, id, NOW);
+    expect(column(db, nextMorning(NOW)).me).toMatchObject([{ questions: [{ id }] }]);
+    notifyAsks(db, asks(db, []), false);
+    expect(told(db)).toEqual([]);
+  });
+
+  test("answered in the session meanwhile: the reading closes it as any other, and it does not come back", async () => {
+    const db = freshDb();
+    const f = fakeSource([session("s1", { turn: "r2" })]);
+    keepSessions(db, "fake", f.sessions, NOW);
+    db.prepare("UPDATE board_sessions SET read_turn = 'r1'").run();
+    const id = question(db);
+    putOff(db, id, NOW);
+    f.said.set("s1", [{ who: "session", turn: "r1", text: "Shall I ship it now?" }, { who: "me", turn: "r2", text: "Ship it." }, { who: "session", turn: "r2", text: "Shipped." }]);
+    let shown = "";
+    const ask: AskModel = async (p) => { shown = p; return { text: JSON.stringify({ closed: [{ id: "q1", why: "答了", evidence: "Ship it." }] }), costUsd: 0 }; };
+    expect(await readDue(db, f.source, [], ask, () => NOW)).toBe(1);
+    expect(shown).toContain("- q1｜Ship it now?"); // still among the questions the model is to settle
+    expect(getQuestion(db, id)).toMatchObject({ status: "closed", closed_why: "答了" });
+    expect(column(db, nextMorning(NOW))).toMatchObject({ me: [], doing: [{ questions: [], later: [] }] });
+  });
+
+  test("said again as it was, it stays put off; one that comes to ask something else is on the board again, and news if I was not told of it", async () => {
+    const db = freshDb();
+    const f = fakeSource([session("s1", { turn: "r2" })]);
+    keepSessions(db, "fake", f.sessions, NOW);
+    db.prepare("UPDATE board_sessions SET read_turn = 'r1'").run();
+    const id = question(db);
+    putOff(db, id, NOW);
+    const changed = (o: object): AskModel => async () => ({ text: JSON.stringify({ changed: [{ id: "q1", ...o }] }), costUsd: 0 });
+    f.said.set("s1", [{ who: "session", turn: "r1", text: "Shall I ship it now?" }, { who: "relayed", turn: "r2", text: "CI is green." }, { who: "session", turn: "r2", text: "CI is green. Shall I ship it now, then?" }]);
+    await readDue(db, f.source, [], changed({ quote: "Shall I ship it now, then?", stalled: true }), () => NOW + MIN);
+    expect(getQuestion(db, id)).toMatchObject({ question: "Ship it now?", quote: "Shall I ship it now, then?", later_until: nextMorning(NOW) });
+    expect(column(db, NOW + MIN).me).toEqual([]);
+    expect(asks(db, [])).toEqual([]);
+
+    f.sessions[0]!.turn = "r3";
+    keepSessions(db, "fake", f.sessions, NOW + 2 * MIN);
+    f.said.get("s1")!.push({ who: "relayed", turn: "r3", text: "The site is down." }, { who: "session", turn: "r3", text: "The release broke the site. Shall I roll it back?" });
+    await readDue(db, f.source, [], changed({ question: "Roll the release back?", quote: "Shall I roll it back?", stalled: true }), () => NOW + 5 * MIN);
+    expect(getQuestion(db, id)).toMatchObject({ question: "Roll the release back?", later_until: null });
+    expect(column(db, NOW + 5 * MIN).me).toMatchObject([{ questions: [{ id, question: "Roll the release back?" }], later: [] }]);
+    notifyAsks(db, asks(db, []), false);
+    expect(told(db)).toEqual([id]);
+  });
+
+  test("put off while the model was reading: the reading does not undo it", () => {
+    const { db, id } = setup();
+    const known = questionsOf(db, openMatters(db, [])[0]!, ["open"]); // as the reading saw it, before I put it off
+    putOff(db, id, NOW);
+    const s1 = row(db, "s1");
+    applyUpdate(db, [{ session: s1, who: "session", turn: "r1", text: "Shall I ship it now?" }], known,
+      { closed: [], changed: [{ id: "q1", question: null, options: null, stalled: true, quote: "Shall I ship it now?", session: null, due: null }], new: [], summary: null, waiting: [], next: null }, { first: new Set(), now: NOW + MIN });
+    expect(getQuestion(db, id)!.later_until).toBe(nextMorning(NOW));
+  });
+
+  test("had back the same day: on its card again, and not news either", () => {
+    const { db, id } = setup();
+    putOff(db, id, NOW);
+    bringBack(db, id, NOW + MIN);
+    expect(column(db, NOW + MIN).me).toMatchObject([{ questions: [{ id, askedAt: NOW - 10 * MIN }], later: [] }]);
+    expect(asks(db, [])).toEqual([]);
+    putOff(db, id, NOW + 2 * MIN); // and off again
+    expect(column(db, NOW + 2 * MIN).me).toEqual([]);
+  });
+
+  test("only an open question can be put off; an answer that then fails is still told of", async () => {
+    const { db, f, id, send } = setup();
+    expect(() => putOff(db, "q_none", NOW)).toThrow(BoardConflict);
+    putOff(db, id, NOW);
+    bringBack(db, id, NOW);
+    answerQuestion(db, id, "Ship", NOW);
+    expect(() => putOff(db, id, NOW)).toThrow(BoardConflict); // on its way to the session
+    f.state.result = { ok: false, down: false, error: "The thread is locked." };
+    f.state.arrives = false;
+    await send(NOW + MIN);
+    expect(() => putOff(db, id, NOW + MIN)).toThrow(BoardConflict);
+    expect(asks(db, []).map((a) => a.id)).toEqual([`${id}:failed:1`]);
+    undoAnswer(db, id, NOW + MIN);
+    dropQuestion(db, id, NOW + MIN);
+    expect(() => putOff(db, id, NOW + MIN)).toThrow(BoardConflict);
+    expect(() => bringBack(db, id, NOW + MIN)).toThrow(BoardConflict);
+  });
+
+  test("a ledger from before there was 「晚点再说」 (v0.1.0-beta.31) opens with its questions, and takes the new column", () => {
+    const dir = tmp();
+    const old = new Database(join(dir, "sidekick.db"));
+    // board_questions as that release made it (git show v0.1.0-beta.31:src/db.ts).
+    old.exec(`
+      CREATE TABLE board_questions (
+        id          TEXT PRIMARY KEY,
+        session     TEXT NOT NULL,
+        question    TEXT NOT NULL,
+        options     TEXT NOT NULL,
+        kind        TEXT NOT NULL,
+        stalled     INTEGER NOT NULL,
+        quote       TEXT NOT NULL,
+        due         TEXT,
+        asked_at    INTEGER,
+        created_at  INTEGER NOT NULL,
+        updated_at  INTEGER NOT NULL,
+        status      TEXT NOT NULL DEFAULT 'open',
+        closed_why  TEXT,
+        evidence    TEXT,
+        suggested   TEXT,
+        answer      TEXT,
+        answered_at INTEGER,
+        send_at     INTEGER,
+        sent_at     INTEGER,
+        tries       INTEGER NOT NULL DEFAULT 0,
+        hold        TEXT,
+        error       TEXT
+      );
+      CREATE INDEX idx_board_questions_status ON board_questions(status, session);
+    `);
+    old.prepare(`INSERT INTO board_questions (id, session, question, options, kind, stalled, quote, asked_at, created_at, updated_at)
+                 VALUES ('q_old', 's1', 'Ship it now?', '["Ship","Wait"]', 'approve', 1, 'Shall I ship it now?', ?, ?, ?)`).run(NOW - 10 * MIN, NOW - 10 * MIN, NOW - 10 * MIN);
+    old.close();
+    const db = openDb(dir);
+    keepSessions(db, "fake", [session("s1")], NOW);
+    expect(getQuestion(db, "q_old")).toMatchObject({ status: "open", later_until: null });
+    expect(column(db).me).toMatchObject([{ questions: [{ id: "q_old", options: ["Ship", "Wait"] }], later: [] }]);
+    expect(asks(db, []).map((a) => a.id)).toEqual(["q_old"]);
+    putOff(db, "q_old", NOW);
+    expect(column(db, NOW + MIN).me).toEqual([]);
+    expect(question(db)).toStartWith("q_"); // new ones go in beside it
+    db.close();
+    const again = openDb(dir); // and opening it once more changes nothing
+    expect(getQuestion(again, "q_old")!.later_until).toBe(nextMorning(NOW));
+    answerQuestion(again, "q_old", "Ship", nextMorning(NOW));
+    expect(getQuestion(again, "q_old")).toMatchObject({ status: "answered", answer: "Ship" });
+  });
+});
+
 describe("telling me", () => {
   test("each new question once; marked while the menu bar app shows its own", () => {
     const db = freshDb();
@@ -561,6 +815,104 @@ describe("threads of T3 Code", () => {
     ];
     const source = t3Source(db, "/ws", async () => ({ code: 0, stdout: JSON.stringify({ messages }), stderr: "" }));
     expect((await source.messages("t1"))!.map((m) => m.who)).toEqual(["me", "relayed", "relayed"]);
+  });
+
+  test("output of T3 the board makes nothing of: it is not asked rather than empty, the doctor says so, and stops once it knows it again", async () => {
+    const db = freshDb();
+    let listed: unknown = [];
+    let shown: object = { messages: [] };
+    const exec: T3Exec = async (args) => ({ code: 0, stdout: JSON.stringify(args[1] === "list" ? listed : shown), stderr: "" });
+    const source = t3Source(db, "/ws", exec, () => NOW);
+    // A project with no thread yet, a thread with no message yet: nothing odd.
+    expect(await source.list()).toEqual([]);
+    expect(await source.messages("t1")).toEqual([]);
+    expect(t3Unknown(db)).toEqual({ threads: false, messages: false });
+    expect(boardCheck(db, NOW).status).toBe("ok");
+
+    // Threads listed, and not one the board knows: a field it goes by has another name now. The command reports no error.
+    const renamed = (threadId: string) => thread({ threadId, latestRunId: undefined, latestTurnId: "r1" });
+    listed = [renamed("t1"), renamed("t2")];
+    expect(await source.list()).toBeNull();
+    expect(t3Unknown(db)).toEqual({ threads: true, messages: false });
+    const unknown = boardCheck(db, NOW);
+    expect(unknown).toMatchObject({ status: "warn", fix: expect.stringContaining("Sidekick") });
+    for (const part of ["一个都认不出", "停在认不出之前的样子", "T3 Code 升级后"]) expect(unknown.detail).toContain(part);
+    listed = [renamed("t1"), thread({ threadId: "t2" })]; // one of the shape it knows is enough
+    expect((await source.list())!.map((s) => s.id)).toEqual(["t2"]);
+    expect(boardCheck(db, NOW).status).toBe("ok");
+    listed = [null, "t1", 3]; // nothing like a thread
+    expect(await source.list()).toBeNull();
+    expect(boardCheck(db, NOW).status).toBe("warn");
+    // Imported history and nothing else, as in a project never worked on in T3: threads it knows, none of them a matter of mine.
+    listed = [thread({ latestRunId: null }), thread({ threadId: "t2", latestRunId: null })];
+    expect(await source.list()).toEqual([]);
+    expect(t3Unknown(db, NOW).threads).toBe(false);
+    expect(boardCheck(db, NOW).status).toBe("ok");
+    listed = { threads: [thread({})] }; // no list at all: the same, not "T3 is closed"
+    expect(await source.list()).toBeNull();
+    expect(t3Unknown(db).threads).toBe(true);
+    expect(boardCheck(db, NOW).status).toBe("warn");
+    listed = [];
+    expect(await source.list()).toEqual([]);
+    expect(boardCheck(db, NOW).status).toBe("ok");
+
+    // Messages shown, and none made out: not a session that said nothing.
+    shown = { messages: [{ role: "user", runId: "r1", content: "look" }, { role: "assistant", runId: "r1", content: "Shall I ship it now?" }] };
+    await expect(source.messages("t2")).rejects.toThrow("认不出");
+    expect(t3Unknown(db, NOW)).toEqual({ threads: false, messages: true });
+    expect(boardCheck(db, NOW)).toMatchObject({ status: "warn", detail: expect.stringContaining("T3 Code 升级后"), fix: expect.stringContaining("补读") });
+    // It counts while the reading that failed on them is tried again, which says so anew; after that nothing waits to be read.
+    expect(boardCheck(db, NOW + RETRY_MS + MIN).status).toBe("warn");
+    expect(t3Unknown(db, NOW + 2 * RETRY_MS + MIN).messages).toBe(false);
+    expect(boardCheck(db, NOW + 2 * RETRY_MS + MIN).status).toBe("ok");
+    shown = { messages: [{ role: "user", runId: "r1", creationSource: "web", text: "look" }, { role: "tool", text: "x" }] };
+    expect(await source.messages("t2")).toHaveLength(1);
+    expect(boardCheck(db, NOW).status).toBe("ok");
+    shown = { messages: [{ role: "assistant", runId: "r1", text: "  " }] }; // of the shape it knows, and saying nothing
+    expect(await source.messages("t2")).toEqual([]);
+    expect(boardCheck(db, NOW).status).toBe("ok");
+    shown = { items: [] }; // no list of messages at all
+    await expect(source.messages("t2")).rejects.toThrow("认不出");
+    expect(boardCheck(db, NOW).status).toBe("warn");
+    shown = { messages: [] };
+    await source.messages("t2");
+    expect(boardCheck(db, NOW).status).toBe("ok");
+  });
+
+  test("threads the board cannot make out: its sessions stay on it, and an answer waits instead of failing", async () => {
+    const db = freshDb();
+    let listed: object[] = [thread({})];
+    const sent: string[] = [];
+    const exec: T3Exec = async (args, input) => {
+      if (args[1] === "send") sent.push(input!);
+      return { code: 0, stdout: JSON.stringify(args[1] === "list" ? listed : { messages: [] }), stderr: "" };
+    };
+    const source = t3Source(db, "/ws", exec);
+    keepSessions(db, "t3", (await source.list())!, NOW);
+    const id = question(db, { session: "t1" });
+    answerQuestion(db, id, "Ship", NOW);
+    listed = [thread({ latestRunId: undefined, latestTurnId: "r1" })];
+    expect(await sendAnswers(db, source, () => NOW + MIN)).toEqual({ sent: 0, failed: 0, held: 1 });
+    expect(row(db, "t1").gone).toBe(0);
+    expect(column(db, NOW + MIN).doing).toMatchObject([{ title: "Fix it", answers: [{ id, hold: "down", undoable: true }] }]);
+    listed = [thread({})];
+    expect(await sendAnswers(db, source, () => NOW + 2 * MIN)).toMatchObject({ sent: 1 });
+    expect(sent).toHaveLength(1);
+  });
+
+  test("T3 closed is not output the board cannot make out, nor is it any longer once T3 closes", async () => {
+    const db = freshDb();
+    let answer = { code: 1, stdout: "", stderr: "No running T3 Code server" };
+    const source = t3Source(db, "/ws", async () => answer);
+    expect(await source.list()).toBeNull();
+    expect(await source.messages("t1")).toBeNull();
+    expect(t3Unknown(db)).toEqual({ threads: false, messages: false });
+    answer = { code: 0, stdout: JSON.stringify([{ id: "t1", title: "Fix it" }]), stderr: "" };
+    expect(await source.list()).toBeNull();
+    expect(t3Unknown(db).threads).toBe(true);
+    answer = { code: 1, stdout: "", stderr: "No running T3 Code server" };
+    expect(await source.list()).toBeNull();
+    expect(t3Unknown(db).threads).toBe(false);
   });
 
   test("lists the workspace's threads without the triage ones; sends through stdin; tells closed from refused", async () => {
@@ -647,6 +999,45 @@ describe("api", () => {
     expect((await call("POST", `/api/board/questions/${id}/drop`)).status).toBe(200);
     expect((await call("GET", "/api/state")).body.attention).toBe(0);
     expect((await call("POST", "/api/board/questions/q_none/answer", { answer: "x" })).status).toBe(409);
+    stop();
+  });
+
+  test("later takes the card off the badge and tells nobody; back puts it on again", async () => {
+    const { db, id, call, stop } = await serve("t3");
+    expect((await call("POST", `/api/board/questions/${id}/later`)).status).toBe(200);
+    expect(getQuestion(db, id)).toMatchObject({ status: "open", later_until: expect.any(Number) });
+    expect((await call("GET", "/api/state")).body).toMatchObject({ attention: 0, board: { asks: [] } });
+    expect((await call("GET", "/api/board")).body).toMatchObject({ me: [], doing: [{ questions: [], later: [{ id, question: "Ship it now?" }] }] });
+    expect((await call("POST", `/api/board/questions/${id}/back`)).status).toBe(200);
+    expect((await call("GET", "/api/state")).body).toMatchObject({ attention: 1, board: { asks: [] } });
+    expect((await call("GET", "/api/board")).body).toMatchObject({ me: [{ questions: [{ id }], later: [] }], doing: [] });
+    expect((await call("POST", `/api/board/questions/${id}/answer`, { answer: "Ship" })).status).toBe(200);
+    expect((await call("POST", `/api/board/questions/${id}/later`)).status).toBe(409); // only an open one
+    expect((await call("POST", "/api/board/questions/q_none/later")).status).toBe(409);
+    stop();
+  });
+
+  test("T3 output the board makes nothing of: the page is told, so a board that shows nothing new is not taken for nothing waiting", async () => {
+    const { db, id, call, stop } = await serve("t3");
+    expect((await call("GET", "/api/board")).body.t3).toBe("ok");
+    const answers = (stdout: string) => t3Source(db, "/ws", async () => ({ code: 0, stdout, stderr: "" }));
+    await answers(JSON.stringify([{ id: "t1", title: "Fix it" }])).list();
+    expect((await call("GET", "/api/board")).body).toMatchObject({ t3: "unrecognized", me: [{ questions: [{ id }] }] }); // and what was there stays
+    await answers("[]").list();
+    expect((await call("GET", "/api/board")).body.t3).toBe("ok");
+    await answers(JSON.stringify({ messages: [{ role: "user", content: "look" }] })).messages("t1").catch(() => {});
+    expect((await call("GET", "/api/board")).body.t3).toBe("unrecognized");
+    await answers(JSON.stringify({ messages: [{ role: "user", text: "look" }] })).messages("t1");
+    expect((await call("GET", "/api/board")).body.t3).toBe("ok");
+    stop();
+  });
+
+  test("T3 closed after messages the board made nothing of: the page says closed, which is what holds the board up now", async () => {
+    const { db, f, call, stop } = await serve("t3");
+    f.state.down = true;
+    await t3Source(db, "/ws", async () => ({ code: 0, stdout: JSON.stringify({ messages: [{ role: "user", content: "look" }] }), stderr: "" })).messages("t1").catch(() => {});
+    expect(t3Unknown(db).messages).toBe(true);
+    expect((await call("GET", "/api/board")).body.t3).toBe("down");
     stop();
   });
 

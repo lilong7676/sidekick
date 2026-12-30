@@ -27,7 +27,7 @@ function useWide(): boolean {
   return wide;
 }
 
-const act = (id: string, what: "answer" | "undo" | "retry" | "drop", body: Record<string, unknown> = {}) =>
+const act = (id: string, what: "answer" | "undo" | "retry" | "drop" | "later" | "back", body: Record<string, unknown> = {}) =>
   api(`/api/board/questions/${id}/${what}`, { method: "POST", body });
 
 function Question({ q, open, reload }: { q: CardQuestion; open: boolean; reload: () => void }) {
@@ -77,6 +77,7 @@ function Question({ q, open, reload }: { q: CardQuestion; open: boolean; reload:
           <div class="acts">
             {q.options.map((o, i) => <button key={o} class={`btn sm ${i ? "" : "pri"}`} disabled={busy} onClick={() => run("answer", { answer: o })}>{o}</button>)}
             <button class="btn sm ghost" disabled={busy} aria-expanded={saying} onClick={() => setSaying(!saying)}>{t("说别的", "Say something else")}</button>
+            <button class="btn sm ghost" disabled={busy} title={t("今天不再提，明天还没答就回到这里；不告诉会话", "Off the board for today, back tomorrow if still unanswered; the session is not told")} onClick={() => run("later")}>{t("晚点再说", "Later")}</button>
             {open && <button class="btn sm ghost" disabled={busy} title={t("从看板去掉，不告诉会话", "Take it off the board; the session is not told")} onClick={() => run("drop")}>{t("不用管了", "Drop it")}</button>}
           </div>
           {saying && (
@@ -152,13 +153,34 @@ function AskCard({ c, open, toggle, reload }: { c: MatterCard; open: boolean; to
       ))}
       <Answers c={c} reload={reload} />
       {c.waiting.length > 0 && <div class="k-also">{t("另外在等 ", "Also waiting for ")}{waitText(c)}</div>}
+      {open ? <PutOff c={c} open reload={reload} /> : c.later.length > 0 && <div class="k-also">{putOffText(c)}</div>}
       {open && <Background c={c} />}
     </div>
   );
 }
 
+const putOffText = (c: MatterCard) => t(`${c.later.length} 个问题明天再提`, `${c.later.length} question${c.later.length === 1 ? "" : "s"} put off until tomorrow`);
+
+/** The questions I put off until tomorrow: how many, and on an opened card each with the way to have it back today. */
+function PutOff({ c, open, reload }: { c: MatterCard; open: boolean; reload: () => void }) {
+  const [err, setErr] = useState("");
+  if (!c.later.length) return null;
+  if (!open) return <p>{putOffText(c)}</p>;
+  return (
+    <>
+      {c.later.map((q) => (
+        <div key={q.id} class="k-later">
+          <span class="selectable">{t("明天再提：", "Put off until tomorrow: ")}{q.question}</span>
+          <button onClick={() => act(q.id, "back").catch((e) => setErr(String((e as Error).message))).then(reload)}>{t("拿回来", "Bring back")}</button>
+        </div>
+      ))}
+      {err && <div class="error">{err}</div>}
+    </>
+  );
+}
+
 const holdText = (hold: string | null) =>
-  hold === "down" ? t("T3 Code 没开，开了再发", "goes out once T3 Code is open")
+  hold === "down" ? t("先留着，T3 Code 能收了再发", "kept until T3 Code can take it")
     : hold === "waiting" ? t("会话在等另一个回答，之后再发", "goes out after the session's other question")
       : hold === "running" ? t("在核对上次发到没有", "checking whether the last try arrived")
         : t("正在发", "being sent");
@@ -192,6 +214,7 @@ function MatterRow({ c, column, open, toggle, reload }: { c: MatterCard; column:
       {column === "doing" && c.waiting.length > 0 && <p>{t("在等 ", "Waiting for ")}{waitText(c)}</p>}
       {c.unanswered > 0 && <p class="w">{t(`收起时还有 ${c.unanswered} 个问题没答`, `Finished with ${c.unanswered} question${c.unanswered === 1 ? "" : "s"} unanswered`)}</p>}
       <Answers c={c} reload={reload} />
+      <PutOff c={c} open={open} reload={reload} />
       {open && <Background c={c} inRow={column !== "waiting"} />}
     </div>
   );
@@ -267,6 +290,7 @@ export function Board({ state, tick, column, setColumn, adding, onOpen, onPerson
     <>
       <Banners state={state} onDoctor={onDoctor} onAbout={onAbout} />
       {p.t3 === "down" && <div class="banner warn"><Icon name="info" size="s" /><span>{t("T3 Code 没开：看板停在上次的样子，你的答案先留着，打开后再发。", "T3 Code is closed: the board stands as it was, and your answers go out once it is open.")}</span></div>}
+      {p.t3 === "unrecognized" && <div class="banner warn"><Icon name="info" size="s" /><span>{t("T3 Code 的输出看板认不出了，多半是它升级后变了：会话新问的事不会出现在这里，在这里答的也可能发不过去。先到 T3 Code 里看、在那边答。设置 → 诊断 的「看板」一项写了怎么办。", "The board can no longer make out what T3 Code prints, most likely since an upgrade of it: what sessions newly ask does not show here, and an answer given here may not get through. Look in T3 Code and answer there. Board under Settings → Diagnostics says what to do.")}</span></div>}
       <GettingStarted doctorAt={state?.doctor?.at} linearOn={Boolean(state?.linear)} onPersona={onPersona} onLinear={onLinear} />
       {adding && <Composer onSent={onOpen} focus />}
       {err && <div class="error">{err}</div>}

@@ -296,13 +296,16 @@ export interface CardQuestion {
 export interface MatterCard {
   type: "matter"; key: string; title: string; questions: CardQuestion[]; asides: string[];
   answers: Array<{ id: string; question: string; answer: string; sent: boolean; hold: string | null; undoable: boolean }>;
+  /** Questions I put off: back among `questions` the next morning, or when I ask for them. */
+  later: Array<{ id: string; question: string }>;
   sessions: Array<{ id: string; title: string; state: "running" | "stopped" | "failed" | "waiting"; link: string | null }>;
   summary: string | null; waiting: Array<{ who: string; what: string }>; next: string | null; at: number; unanswered: number;
 }
 export type BoardItem = MatterCard
   | { type: "task"; key: string; at: number; task: Task; approvals: Approval[] }
   | { type: "handoff"; key: string; at: number; handoff: Handoff };
-export interface BoardPage { me: BoardItem[]; doing: BoardItem[]; waiting: BoardItem[]; done: BoardItem[]; t3: "ok" | "down"; reading: boolean }
+/** t3 unrecognized: T3 Code answers, and the board makes nothing of its threads or of a thread's messages (its output changed): the board shows nothing new. */
+export interface BoardPage { me: BoardItem[]; doing: BoardItem[]; waiting: BoardItem[]; done: BoardItem[]; t3: "ok" | "down" | "unrecognized"; reading: boolean }
 
 /** Signing in to Slack from the panel (src/slacklogin.ts). */
 export interface LoginJob { state: "idle" | "running" | "ok" | "failed"; startedAt: number | null; message: string }

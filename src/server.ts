@@ -10,8 +10,9 @@ import { chmodSync, existsSync, mkdirSync, openSync, readSync, closeSync, statSy
 import { dirname, join } from "node:path";
 import index from "../web/index.html";
 import { decide, SIGN_APPROVED, SIGN_AUTO } from "./approvals.ts";
-import { answerQuestion, BoardConflict, dropQuestion, retryAnswer, undoAnswer } from "./board.ts";
+import { answerQuestion, BoardConflict, bringBack, dropQuestion, putOff, retryAnswer, undoAnswer } from "./board.ts";
 import type { Board } from "./board-run.ts";
+import { t3Unknown } from "./board-t3.ts";
 import type { Profile } from "./config.ts";
 import type { RunRow } from "./db.ts";
 import type { DeskStatus } from "./desk.ts";
@@ -369,7 +370,10 @@ export function startServer(deps: ServerDeps): Served {
         const b = board();
         if (!b) throw new HttpError(404, t("「谁来处理 Slack」选了 T3 Code 才有看板", "There is a board only while T3 Code handles Slack"));
         const up = await b.refresh();
-        return json({ ...b.columns(await t3States.fresh()), t3: up ? "ok" : "down", reading: b.isReading });
+        // unrecognized: T3 answers, and the board makes nothing of its threads or of a thread's messages (board-t3.ts).
+        // T3 closed since messages were not made out is down: that is what holds the board up now.
+        const odd = t3Unknown(db);
+        return json({ ...b.columns(await t3States.fresh()), t3: odd.threads || (up && odd.messages) ? "unrecognized" : up ? "ok" : "down", reading: b.isReading });
       }),
     },
     // My answer to a question. It goes to the session UNDO_MS later (board.ts), so undo can still stop it.
@@ -382,6 +386,9 @@ export function startServer(deps: ServerDeps): Served {
     "/api/board/questions/:id/undo": { POST: onQuestion(authed, (id) => undoAnswer(db, id)) },
     "/api/board/questions/:id/retry": { POST: onQuestion(authed, (id) => { retryAnswer(db, id); deps.board?.answered(0); }) },
     "/api/board/questions/:id/drop": { POST: onQuestion(authed, (id) => dropQuestion(db, id)) },
+    // 「晚点再说」: off the board until the next morning, and back before that if I ask for it.
+    "/api/board/questions/:id/later": { POST: onQuestion(authed, (id) => putOff(db, id)) },
+    "/api/board/questions/:id/back": { POST: onQuestion(authed, (id) => bringBack(db, id)) },
     "/api/linear": {
       GET: authed(async () => json(await linearState())),
       PUT: authed(async (req) => {

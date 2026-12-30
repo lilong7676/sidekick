@@ -279,10 +279,15 @@ export function applyUpdate(db: Database, chunk: Said[], known: BoardQuestionRow
       const from = asked(c.quote, c.session ?? names.get(q.session) ?? null);
       if (!from) { n.refused += 1; continue; }
       const nowStalls = c.stalled === true && q.stalled === 0; // new to me: ask as if it were
-      db.prepare(`UPDATE board_questions SET question = ?, options = ?, stalled = ?, quote = ?, due = ?, session = ?, asked_at = ?, updated_at = ?
+      // What I put off (board.ts putOff) is the question as it stood: one that asks something else now is on the
+      // board again, as if never put off. Better a question twice than one I do not see. Read from the row as it
+      // is now, not from `q`: I may have put it off while the model was reading.
+      const other = c.question !== null && c.question !== q.question;
+      db.prepare(`UPDATE board_questions SET question = ?, options = ?, stalled = ?, quote = ?, due = ?, session = ?, asked_at = ?,
+                    later_until = CASE WHEN ? THEN NULL ELSE later_until END, updated_at = ?
                   WHERE id = ? AND status = 'open'`)
         .run(c.question ?? q.question, c.options ? JSON.stringify(c.options) : q.options, Number(c.stalled ?? q.stalled === 1), from.quote, c.due ?? q.due, from.x.session.id,
-          nowStalls ? askedAt(from.x) : q.asked_at, o.now, q.id);
+          nowStalls ? askedAt(from.x) : q.asked_at, Number(other), o.now, q.id);
     }
     for (const q of u.new) {
       const from = asked(q.quote, q.session);
@@ -313,24 +318,28 @@ export function dueMatters(db: Database, miscGroups: string[], now = Date.now())
   });
 }
 
-/** Read one matter's new conversation. False when its source could not be asked: nothing is recorded, the next pass tries. */
+/**
+ * Read one matter's new conversation. False when its source could not be asked: nothing is recorded, the
+ * next pass tries. Messages the source got and could not make out are a reading that failed, like a model
+ * that gave no answer: the turns stay unread and it is tried again after RETRY_MS.
+ */
 export async function readMatter(db: Database, source: BoardSource, d: DueMatter, ask: AskModel, clock: () => number = Date.now): Promise<boolean> {
   const started = clock();
-  const said: Said[] = [];
   const first = new Set<string>();
   const seen = db.prepare("UPDATE board_sessions SET read_turn = ? WHERE id = ?");
-  for (const s of d.due) {
-    const messages = await source.messages(s.id);
-    if (!messages) return false;
-    const r = newlySaid(s, messages);
-    if (r.first) first.add(s.id);
-    said.push(...r.said);
-    if (!r.said.length) seen.run(s.turn, s.id); // a turn that said nothing
-  }
-  if (!said.length) return true;
   const tally: Tally = { calls: 0, costUsd: 0 };
   let error: string | null = null;
   try {
+    const said: Said[] = [];
+    for (const s of d.due) {
+      const messages = await source.messages(s.id);
+      if (!messages) return false;
+      const r = newlySaid(s, messages);
+      if (r.first) first.add(s.id);
+      said.push(...r.said);
+      if (!r.said.length) seen.run(s.turn, s.id); // a turn that said nothing
+    }
+    if (!said.length) return true;
     for (const chunk of chunks(said)) {
       // Each call sees what the one before it left.
       const m: Matter = { ...d.matter, sessions: d.matter.sessions.map((s) => db.prepare("SELECT * FROM board_sessions WHERE id = ?").get(s.id) as BoardSessionRow) };
